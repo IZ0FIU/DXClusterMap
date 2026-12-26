@@ -109,7 +109,9 @@ class AlertSounds(QObject):
         # "system" = QtTextToSpeech/espeak, "piper" = voce neurale Serena
         self._engine_name = "system"
         self._piper_proc = None
-        self._piper_lock = threading.Lock()
+        self._piper_lock = threading.Lock()        # una sintesi alla volta
+        self._piper_state_lock = threading.Lock()  # sequenza e processo
+        self._voice_seq = 0
 
     # ---------- voce ----------
     def set_voice_engine(self, name: str):
@@ -120,8 +122,11 @@ class AlertSounds(QObject):
         self._engine_name = name
         self._voice = None
         self._voice_checked = False
-        if name != "piper":
-            self._stop_piper()
+        with self._piper_state_lock:
+            self._voice_seq += 1   # invalida eventuali sintesi in corso
+        self._stop_piper()
+        if name == "piper":
+            self._cleanup_voice_files()
 
     @staticmethod
     def piper_available() -> bool:
@@ -170,30 +175,90 @@ class AlertSounds(QObject):
     # ---------- voce neurale (Piper) ----------
     def _speak_piper(self, text: str):
         """Sintetizza in un thread separato: la GUI non si blocca."""
+        with self._piper_state_lock:
+            self._voice_seq += 1
+            seq = self._voice_seq
         self._stop_piper()
-        threading.Thread(target=self._piper_worker, args=(text,),
+        threading.Thread(target=self._piper_worker, args=(text, seq),
                          daemon=True).start()
 
-    def _stop_piper(self):
-        proc = self._piper_proc
-        self._piper_proc = None
+    @staticmethod
+    def _terminate_proc(proc):
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
             except OSError:
                 pass
 
-    def _piper_worker(self, text: str):
+    def _stop_piper(self):
+        with self._piper_state_lock:
+            proc = self._piper_proc
+            self._piper_proc = None
+        self._terminate_proc(proc)
+
+    def _current_seq(self) -> int:
+        with self._piper_state_lock:
+            return self._voice_seq
+
+    @staticmethod
+    def _discard_voice_file(path: str):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _cleanup_voice_files(keep: str | None = None):
+        """Elimina i WAV temporanei delle frasi già riprodotte."""
+        try:
+            names = os.listdir(piper_voice.CACHE_DIR)
+        except OSError:
+            return
+        for name in names:
+            if not (name.startswith("voice-") and name.endswith(".wav")):
+                continue
+            full = os.path.join(piper_voice.CACHE_DIR, name)
+            if full != keep:
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+
+    def _piper_worker(self, text: str, seq: int):
         os.makedirs(piper_voice.CACHE_DIR, exist_ok=True)
-        path = os.path.join(piper_voice.CACHE_DIR, "voice.wav")
+        # Un file per richiesta: una sintesi successiva non può sovrascrivere
+        # il WAV mentre il player lo sta ancora leggendo.
+        path = os.path.join(piper_voice.CACHE_DIR, f"voice-{seq}.wav")
         with self._piper_lock:
+            if seq != self._current_seq():
+                return   # richiesta superata da una più recente
             ok = piper_voice.get_engine().synthesize(
                 text, path, volume=self._volume)
-            if not ok:
+        if not ok:
+            if seq == self._current_seq():
                 # Motore neurale non caricabile: torna alla voce di sistema
                 self._speak_external(text)
-                return
-            self._piper_proc = self._play_external(path)
+            return
+        # Prima di riprodurre verifichiamo di essere ancora la richiesta più
+        # recente e fermiamo l'eventuale voce precedente: mai due voci insieme.
+        with self._piper_state_lock:
+            stale = seq != self._voice_seq
+            old = None
+            if not stale:
+                old = self._piper_proc
+                self._piper_proc = None
+        if stale:
+            self._discard_voice_file(path)
+            return
+        self._terminate_proc(old)
+        with self._piper_state_lock:
+            stale = seq != self._voice_seq
+            if not stale:
+                self._piper_proc = self._play_external(path)
+        if stale:
+            self._discard_voice_file(path)
+            return
+        self._cleanup_voice_files(keep=path)
 
     @staticmethod
     def _speak_external(text: str):

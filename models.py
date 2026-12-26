@@ -1,21 +1,27 @@
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-# Bande HF (in kHz) — estendi pure con VHF/UHF se ti serve
+# Bande HF, VHF e UHF (in kHz). I nomi coincidono con quelli ADIF, così il
+# worked-before (B4/NUOVO/BANDA) funziona anche su 4 m, 2 m, 70 cm e 23 cm.
 BANDS = [
     ("160m", 1800, 2000), ("80m", 3500, 4000), ("60m", 5330, 5406),
     ("40m", 7000, 7300), ("30m", 10100, 10150), ("20m", 14000, 14350),
     ("17m", 18068, 18168), ("15m", 21000, 21450), ("12m", 24890, 24990),
     ("10m", 28000, 29700), ("6m", 50000, 54000),
+    ("4m", 70000, 70500), ("2m", 144000, 148000),
+    ("70cm", 430000, 440000), ("23cm", 1240000, 1300000),
 ]
 
-# Colore marker per banda (usato dalla mappa)
+# Colore marker per banda (usato dalla mappa e dalla legenda)
 BAND_COLORS = {
     "160m": "#8b0000", "80m": "#b22222", "60m": "#ff4500",
     "40m": "#ff8c00", "30m": "#ffd700", "20m": "#32cd32",
     "17m": "#00ced1", "15m": "#1e90ff", "12m": "#9370db",
-    "10m": "#ff69b4", "6m": "#ff1493", "?": "#888888",
+    "10m": "#ff69b4", "6m": "#ff1493", "4m": "#da70d6",
+    "2m": "#7cfc00", "70cm": "#00fa9a", "23cm": "#f08080",
+    "?": "#888888",
 }
 
 # Categorizzazione dei modi
@@ -138,6 +144,38 @@ def parse_alert_entries(text: str) -> list:
         if item:
             entries.append((item, band))
     return entries
+
+
+def _fold_text(value) -> str:
+    """Testo minuscolo e senza accenti, per ricerche tolleranti."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    return "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
+
+
+def spot_matches_search(spot, query: str) -> bool:
+    """True se tutte le parole della ricerca compaiono nei campi dello spot.
+
+    Cerca in nominativo DX, spotter, paese, commento, banda, modo, fonte e
+    frequenza. Più parole = tutte devono corrispondere (AND).
+    """
+    tokens = [t for t in _fold_text(query).split() if t]
+    if not tokens:
+        return True
+    fields = (
+        getattr(spot, "dx_call", ""), getattr(spot, "spotter", ""),
+        getattr(spot, "country", ""), getattr(spot, "spotter_country", ""),
+        getattr(spot, "dxcc", ""), getattr(spot, "comment", ""),
+        getattr(spot, "band", ""), getattr(spot, "mode", ""),
+        getattr(spot, "source", ""),
+    )
+    haystack = " ".join(_fold_text(v) for v in fields)
+    freq = getattr(spot, "freq_khz", None)
+    if freq is not None:
+        try:
+            haystack += f" {float(freq):.1f}"
+        except (TypeError, ValueError):
+            pass
+    return all(tok in haystack for tok in tokens)
 
 
 def spot_matches_alert(spot, entries) -> bool:

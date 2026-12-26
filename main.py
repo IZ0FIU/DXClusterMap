@@ -21,17 +21,20 @@ from PySide6.QtWidgets import (
 )
 
 from adif_log import (AdifLog, NEW_BAND, NEW_CALL, NEW_COUNTRY, WORKED,
-                      default_adif_path)
+                      WORK_FILTERS, default_adif_path, matches_work_filter,
+                      normalize_call)
 from alerts_audio import AlertSounds
 from geo import (maidenhead_to_latlon, haversine_km, initial_bearing,
-                 maidenhead_square_center, sunrise_sunset)
+                 latlon_to_maidenhead, maidenhead_square_center, sunrise_sunset)
 from map_view import MapView, valid_call
-from models import BANDS, Spot, parse_alert_entries, spot_matches_alert
+from models import (BANDS, Spot, band_from_freq, parse_alert_entries,
+                    spot_matches_alert, spot_matches_search)
 from providers.spothole import SpotholeProvider, XotaProvider
 from satellite_passes import find_passes
 from satellite_passes_dialog import SatellitePassesDialog
 from solar_dashboard import SolarDashboard
-from satellite_provider import SatelliteProvider, SatelliteTLE
+from satellite_provider import (SatelliteProvider, SatelliteTLE,
+                             spoken_satellite_name)
 from spot_list import SpotList
 from wsjtx_listener import WSJTXListener
 from psk_provider import PSKReporterProvider
@@ -79,13 +82,16 @@ CONTINENTS = [
 QSY_PRESETS = {
     "FT8": {"160m": 1842.0, "80m": 3573.0, "60m": 5357.0, "40m": 7074.0,
             "30m": 10136.0, "20m": 14074.0, "17m": 18100.0, "15m": 21074.0,
-            "12m": 24915.0, "10m": 28074.0, "6m": 50280.0},
+            "12m": 24915.0, "10m": 28074.0, "6m": 50280.0,
+            "4m": 70154.0, "2m": 144174.0, "70cm": 432174.0},
     "FT4": {"160m": 1847.5, "80m": 3575.0, "60m": 5357.5, "40m": 7047.5,
             "30m": 10140.0, "20m": 14080.0, "17m": 18104.0, "15m": 21080.0,
-            "12m": 24919.0, "10m": 28080.0, "6m": 50318.0},
+            "12m": 24919.0, "10m": 28080.0, "6m": 50318.0,
+            "2m": 144170.0, "70cm": 432170.0},
     "CW": {"160m": 1830.0, "80m": 3530.0, "40m": 7020.0, "30m": 10118.0,
            "20m": 14020.0, "17m": 18086.0, "15m": 21025.0, "12m": 24895.0,
-           "10m": 28040.0, "6m": 50100.0},
+           "10m": 28040.0, "6m": 50100.0,
+           "2m": 144050.0, "70cm": 432050.0},
 }
 
 
@@ -123,6 +129,8 @@ class MainWindow(QMainWindow):
         self._notified_ids = set()
         self.current_spot_detail = None
         self.distance_unit = "km"
+        self.hidden_calls = set()   # nominativi nascosti (normalizzati)
+        self._map_offline = False   # True se la mappa usa il fallback locale
 
         # Log ADIF per worked-before e avvisi sonori/vocali
         self.adif = AdifLog()
@@ -282,8 +290,32 @@ class MainWindow(QMainWindow):
         self.solar_dashboard = SolarDashboard()
         layout.addWidget(self.solar_dashboard)
 
+        # Ricerca testuale nell'elenco (DX, spotter, paese, commento, banda, modo)
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText(
+            "🔎 Cerca DX, spotter, paese, banda, modo…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setToolTip(
+            "Filtra elenco e mappa: con più parole devono comparire tutte.\n"
+            "Premi Invio per applicare subito.")
+        layout.addWidget(self.search_edit)
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(200)
+        self._search_timer.timeout.connect(self._apply_filter)
+
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
+        actions.addWidget(QLabel("Da lavorare:"))
+        self.work_combo = QComboBox()
+        for label, value in WORK_FILTERS:
+            self.work_combo.addItem(label, userData=value)
+        self.work_combo.setMinimumWidth(130)
+        self.work_combo.setToolTip(
+            "Filtra gli spot in base al log ADIF:\n"
+            "nuovi DXCC, nuova banda, nuovi nominativi oppure escludi i B4.\n"
+            "Se il log ADIF non è caricato, il filtro non nasconde nulla.")
+        actions.addWidget(self.work_combo)
         actions.addStretch(1)
         self.btn_clear_spots = QPushButton("🧹 Pulisci elenco")
         self.btn_clear_spots.setToolTip(
@@ -641,10 +673,35 @@ class MainWindow(QMainWindow):
         alert_layout.addWidget(self.alert_settings_btn)
         alert_layout.addStretch(1)
         form.addRow("Alert:", alert_row)
+
+        form.addRow(QLabel("Nominativi nascosti"))
+        self.hidden_calls_list = QListWidget()
+        self.hidden_calls_list.setMaximumHeight(110)
+        self.hidden_calls_list.setSelectionMode(
+            QListWidget.SelectionMode.ExtendedSelection)
+        self.hidden_calls_list.setToolTip(
+            "Gli spot di questi nominativi non compaiono in elenco, mappa "
+            "e avvisi")
+        form.addRow(self.hidden_calls_list)
+        hidden_row = QWidget()
+        hidden_layout = QHBoxLayout(hidden_row)
+        hidden_layout.setContentsMargins(0, 0, 0, 0)
+        self.hidden_remove_btn = QPushButton("Rimuovi selezionati")
+        self.hidden_remove_btn.clicked.connect(
+            self._remove_selected_hidden_calls)
+        hidden_layout.addWidget(self.hidden_remove_btn)
+        self.hidden_clear_btn = QPushButton("Svuota elenco")
+        self.hidden_clear_btn.clicked.connect(self._clear_hidden_calls)
+        hidden_layout.addWidget(self.hidden_clear_btn)
+        hidden_layout.addStretch(1)
+        form.addRow(hidden_row)
+
         form.addRow(self._settings_hint(
             "Banda, modo e continente si scelgono nella barra dei filtri "
-            "sopra la mappa. Queste modifiche si applicano subito, anche "
-            "senza premere OK."))
+            "sopra la mappa; ricerca e filtro \"Da lavorare\" sono sopra "
+            "l'elenco spot. Per nascondere un nominativo: clic destro su uno "
+            "spot oppure pulsante nel pannello Dettaglio. Queste modifiche "
+            "si applicano subito, anche senza premere OK."))
 
         # --- Radio ---
         form = self._settings_page("radio", "Radio (Hamlib)")
@@ -864,9 +921,15 @@ class MainWindow(QMainWindow):
             lambda: self._open_settings_page("filtri"))
         m_filters.addAction(self.age_action)
         m_filters.addSeparator()
+        act_search = QAction("🔎 Cerca nell'elenco (Ctrl+Shift+F)", self)
+        act_search.triggered.connect(self._focus_search_edit)
+        m_filters.addAction(act_search)
         act_alerts = QAction("🔔 Modifica alert… (Ctrl+F)", self)
         act_alerts.triggered.connect(self._focus_alert_edit)
         m_filters.addAction(act_alerts)
+        act_hidden = QAction("🚫 Nominativi nascosti…", self)
+        act_hidden.triggered.connect(lambda: self._open_settings_page("filtri"))
+        m_filters.addAction(act_hidden)
         m_filters.addSeparator()
         act_all_filters = QAction("Tutti i filtri…", self)
         act_all_filters.triggered.connect(
@@ -968,6 +1031,12 @@ class MainWindow(QMainWindow):
         self.sat_btn.showMenu()
 
     def _build_statusbar(self):
+        self.status_point = QLabel("")
+        self.status_point.setStyleSheet("color: #4fc3f7;")
+        self.status_point.setToolTip(
+            "Ultimo punto cliccato sulla mappa: coordinate, locator, "
+            "distanza e azimut dalla tua stazione")
+        self.statusBar().addPermanentWidget(self.status_point)
         self.status_adif = QLabel("Log ADIF: —")
         self.status_adif.setStyleSheet("color: #8d9099;")
         self.status_adif.setToolTip("QSO caricati dal log ADIF per il worked-before")
@@ -1064,6 +1133,9 @@ class MainWindow(QMainWindow):
         self.lbl_distance.setStyleSheet("color: #0a5; font-weight: bold;")
         form.addRow("Distanza:", self.lbl_distance)
 
+        self.lbl_locator = QLabel("—")
+        form.addRow("Locator:", self.lbl_locator)
+
         self.lbl_comment = QLabel("—")
         self.lbl_comment.setWordWrap(True)
         form.addRow("Commento:", self.lbl_comment)
@@ -1083,6 +1155,13 @@ class MainWindow(QMainWindow):
         self.btn_copy.setToolTip("Copia le informazioni dello spot negli appunti (23)")
         self.btn_copy.clicked.connect(self._copy_spot_info)
         layout.addWidget(self.btn_copy)
+
+        self.btn_hide_call = QPushButton("🚫 Nascondi nominativo")
+        self.btn_hide_call.setToolTip(
+            "Nasconde questo nominativo da elenco, mappa e avvisi.\n"
+            "Si ripristina da Impostazioni → Filtri → Nominativi nascosti.")
+        self.btn_hide_call.clicked.connect(self._hide_current_call)
+        layout.addWidget(self.btn_hide_call)
 
         self.btn_tune = QPushButton("📻 Sintonizza radio")
         self.btn_tune.setToolTip(
@@ -1273,6 +1352,7 @@ class MainWindow(QMainWindow):
         if not QSettings().value("satellites/aos_alerts", True, type=bool):
             return
         now = datetime.now(timezone.utc)
+        due = []
         for sat_pass in self._next_passes_soon():
             key = (sat_pass.satellite, sat_pass.aos.isoformat())
             if key in self._aos_notified:
@@ -1284,15 +1364,24 @@ class MainWindow(QMainWindow):
             if len(self._aos_notified) > 1000:
                 self._aos_notified.clear()
                 self._aos_notified.add(key)
-            mins_int = max(1, round(mins))
+            due.append((sat_pass, max(1, round(mins))))
+        if not due:
+            return
+        if self._sound_enabled():
+            self.alert_sounds.play("alert")
+        if self._voice_enabled():
+            # Un'unica frase anche con più passaggi vicini: niente voci
+            # che si sovrappongono o si troncano a vicenda.
+            phrases = [
+                f"Passaggio {spoken_satellite_name(sat_pass.satellite)} "
+                f"tra {mins_int} minuti"
+                for sat_pass, mins_int in due
+            ]
+            self.alert_sounds.speak(". ".join(phrases))
+        for sat_pass, mins_int in due:
             body = (f"AOS {sat_pass.aos:%H:%M} UTC · elev. max "
                     f"{sat_pass.max_elevation:.0f}° · az. {sat_pass.aos_azimuth:.0f}°")
             title = f"🛰 {sat_pass.satellite} tra {mins_int} min"
-            if self._sound_enabled():
-                self.alert_sounds.play("alert")
-            if self._voice_enabled():
-                self.alert_sounds.speak(
-                    f"Passaggio {sat_pass.satellite} tra {mins_int} minuti")
             self.tray_icon.showMessage(
                 "🛰 Passaggio satellite",
                 f"{sat_pass.satellite} tra {mins_int} minuti — {body}",
@@ -1342,6 +1431,11 @@ class MainWindow(QMainWindow):
             self.lbl_distance.setText(f"{dist:.0f} {unit_str} — az {az:.0f}°")
         else:
             self.lbl_distance.setText("Locator non impostato")
+
+        if spot.has_coords:
+            self.lbl_locator.setText(latlon_to_maidenhead(spot.lat, spot.lng))
+        else:
+            self.lbl_locator.setText("—")
 
         self.lbl_comment.setTextFormat(Qt.PlainText)
         self.lbl_comment.setText((spot.comment or "Nessun commento")[:200])
@@ -1409,6 +1503,21 @@ class MainWindow(QMainWindow):
         saved_alerts = settings.value("alerts/list", "", type=str)
         if saved_alerts:
             self.alert_edit.setText(saved_alerts)
+
+        saved_hidden = settings.value("filters/hidden_calls", [], type=list) or []
+        if isinstance(saved_hidden, str):
+            saved_hidden = [saved_hidden]
+        self.hidden_calls = {normalize_call(c) for c in saved_hidden
+                             if normalize_call(c)}
+        self._refresh_hidden_calls_list()
+
+        saved_work = settings.value("filters/work_filter", "", type=str)
+        idx = self.work_combo.findData(saved_work or None)
+        if idx < 0:
+            idx = 0
+        self.work_combo.blockSignals(True)
+        self.work_combo.setCurrentIndex(idx)
+        self.work_combo.blockSignals(False)
 
         saved_call = settings.value("user/callsign", "", type=str)
         self.callsign_edit.setText(saved_call)
@@ -1541,6 +1650,14 @@ class MainWindow(QMainWindow):
         self.port_spin.valueChanged.connect(self._on_wsjtx_port_changed)
         self.spot_list.spot_selected.connect(self._on_spot_selected)
         self.spot_list.spot_activated.connect(self._on_spot_activated)
+        self.spot_list.spot_hide_requested.connect(self._on_spot_hide_requested)
+        self.spot_list.spot_search_requested.connect(self._on_spot_search_requested)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        self.search_edit.returnPressed.connect(self._apply_search_now)
+        self.work_combo.currentIndexChanged.connect(self._on_work_filter_changed)
+        self.map.point_clicked.connect(self._on_map_point_clicked)
+        self.map.target_requested.connect(self._on_map_target_requested)
+        self.map.offline_changed.connect(self._on_map_offline_changed)
         self.sound_cb.toggled.connect(self._on_sound_toggled)
         self.voice_cb.toggled.connect(self._on_voice_toggled)
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
@@ -1550,6 +1667,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self.refresh)
         QShortcut(QKeySequence("Escape"), self, activated=self._on_escape)
         QShortcut(QKeySequence("Ctrl+F"), self, activated=self._focus_alert_edit)
+        QShortcut(QKeySequence("Ctrl+Shift+F"), self,
+                  activated=self._focus_search_edit)
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_full_map)
 
     # ---------- Eventi ----------
@@ -1616,6 +1735,122 @@ class MainWindow(QMainWindow):
         self.alert_edit.setFocus()
         self.alert_edit.selectAll()
 
+    def _focus_search_edit(self):
+        self.dock_spot.show()
+        self.search_edit.setFocus()
+        self.search_edit.selectAll()
+
+    # ---------- Ricerca, nominativi nascosti, filtro "Da lavorare" ----------
+    def _on_search_changed(self, _text):
+        self._search_timer.start()
+
+    def _apply_search_now(self):
+        self._search_timer.stop()
+        self._apply_filter()
+
+    def _on_work_filter_changed(self, _index):
+        value = self.work_combo.currentData()
+        QSettings().setValue("filters/work_filter", value or "")
+        self._apply_filter()
+
+    def _is_hidden_call(self, call) -> bool:
+        base = normalize_call(call)
+        return bool(base) and base in self.hidden_calls
+
+    def _refresh_hidden_calls_list(self):
+        if not hasattr(self, "hidden_calls_list"):
+            return
+        self.hidden_calls_list.clear()
+        self.hidden_calls_list.addItems(sorted(self.hidden_calls))
+
+    def _persist_hidden_calls(self):
+        QSettings().setValue("filters/hidden_calls", sorted(self.hidden_calls))
+        self._refresh_hidden_calls_list()
+
+    def hide_call(self, call):
+        """Nasconde un nominativo da elenco, mappa e avvisi."""
+        base = normalize_call(call)
+        if not base:
+            return
+        if base not in self.hidden_calls:
+            self.hidden_calls.add(base)
+            self._persist_hidden_calls()
+            self._apply_filter()
+            if self.current_spot_detail and self._is_hidden_call(
+                    self.current_spot_detail.dx_call):
+                self.current_spot_detail = None
+                self._back_to_list()
+            self.statusBar().showMessage(
+                f"Nominativo {base} nascosto (si ripristina da Impostazioni "
+                "→ Filtri)", 4000)
+
+    def unhide_call(self, call):
+        base = normalize_call(call)
+        if base in self.hidden_calls:
+            self.hidden_calls.discard(base)
+            self._persist_hidden_calls()
+            self._apply_filter()
+
+    def _on_spot_hide_requested(self, spot):
+        if spot is not None:
+            self.hide_call(spot.dx_call)
+
+    def _on_spot_search_requested(self, call):
+        self.dock_spot.show()
+        self.search_edit.setText(call or "")
+        self._apply_search_now()
+
+    def _hide_current_call(self):
+        if self.current_spot_detail is not None:
+            self.hide_call(self.current_spot_detail.dx_call)
+
+    def _remove_selected_hidden_calls(self):
+        changed = False
+        for item in self.hidden_calls_list.selectedItems():
+            base = normalize_call(item.text())
+            if base in self.hidden_calls:
+                self.hidden_calls.discard(base)
+                changed = True
+        if changed:
+            self._persist_hidden_calls()
+            self._apply_filter()
+
+    def _clear_hidden_calls(self):
+        if not self.hidden_calls:
+            return
+        self.hidden_calls.clear()
+        self._persist_hidden_calls()
+        self._apply_filter()
+
+    # ---------- Clic sulla mappa: coordinate, locator, distanza ----------
+    def _on_map_point_clicked(self, lat, lng):
+        loc = latlon_to_maidenhead(lat, lng)
+        text = f"📍 {lat:.5f}°, {lng:.5f}° · {loc}"
+        if self.user_lat is not None:
+            dist = haversine_km(self.user_lat, self.user_lng, lat, lng)
+            az = initial_bearing(self.user_lat, self.user_lng, lat, lng)
+            if self.distance_unit == "mi":
+                dist *= 0.621371
+                unit = "mi"
+            else:
+                unit = "km"
+            text += f" · {dist:.0f} {unit} · az {az:.0f}°"
+        self.status_point.setText(text)
+
+    def _on_map_target_requested(self, locator):
+        loc = (locator or "").strip().upper()
+        try:
+            maidenhead_to_latlon(loc)
+        except ValueError:
+            return
+        self.target_edit.setText(loc)
+        self._on_target_changed()
+        self.statusBar().showMessage(f"Rotta verso {loc}", 4000)
+
+    def _on_map_offline_changed(self, offline):
+        self._map_offline = bool(offline)
+        self._update_status()
+
     # ---------- Copia info spot (23) ----------
     def _copy_spot_info(self):
         s = self.current_spot_detail
@@ -1628,12 +1863,17 @@ class MainWindow(QMainWindow):
         ]
         if s.country:
             lines.append(f"Nazione: {s.country}")
+        if s.has_coords:
+            lines.append(f"Locator: {latlon_to_maidenhead(s.lat, s.lng)}")
         if self.user_lat is not None and s.has_coords:
             dist = haversine_km(self.user_lat, self.user_lng, s.lat, s.lng)
             az = initial_bearing(self.user_lat, self.user_lng, s.lat, s.lng)
             if self.distance_unit == "mi":
                 dist *= 0.621371
-            lines.append(f"Distanza: {dist:.0f} — az {az:.0f}°")
+                unit = "mi"
+            else:
+                unit = "km"
+            lines.append(f"Distanza: {dist:.0f} {unit} — az {az:.0f}°")
         if s.comment:
             lines.append(f"Commento: {s.comment[:120]}")
         if valid_call((s.dx_call or "").strip().upper()):
@@ -1873,6 +2113,10 @@ class MainWindow(QMainWindow):
                 settings.remove("user/locator")
         self.map.set_user_location(self.user_lat, self.user_lng)
         self._apply_filter()
+        if self.target_edit.text().strip():
+            self._on_target_changed()
+        if self.current_spot_detail:
+            self._show_spot_details(self.current_spot_detail)
 
     def _on_alerts_changed(self):
         text = self.alert_edit.text().strip()
@@ -1965,7 +2209,11 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _band_spoken(band: str) -> str:
         band = (band or "").strip()
-        return f"{band[:-1]} metri" if band.endswith("m") else band
+        if band.endswith("cm") and band[:-2].isdigit():
+            return f"{band[:-2]} centimetri"
+        if band.endswith("m") and band[:-1].isdigit():
+            return f"{band[:-1]} metri"
+        return band
 
     def _on_sound_toggled(self, checked):
         QSettings().setValue("alerts/sound_enabled", checked)
@@ -2279,6 +2527,11 @@ class MainWindow(QMainWindow):
         if self._rig_busy:
             self.statusBar().showMessage("Radio già in sintonizzazione…", 3000)
             return
+        if band_from_freq(spot.freq_khz) == "?":
+            self.statusBar().showMessage(
+                f"{spot.dx_call}: {spot.freq_khz:.1f} kHz fuori dalle bande "
+                "radioamatoriali riconosciute, sintonizzazione annullata", 5000)
+            return
         self._rig_busy = True
         self.status_rig.setText("📻 sintonizzo…")
         threading.Thread(
@@ -2379,7 +2632,14 @@ class MainWindow(QMainWindow):
         if not alert_entries: return
         new_alerts = []
         for s in self.all_spots:
-            if spot_matches_alert(s, alert_entries) and s.id not in self._notified_ids:
+            if s.id in self._notified_ids:
+                continue
+            if self._is_hidden_call(s.dx_call):
+                # Un nominativo nascosto non avvisa; segna lo spot come già
+                # visto così, se riabilitato, non parte un avviso arretrato.
+                self._notified_ids.add(s.id)
+                continue
+            if spot_matches_alert(s, alert_entries):
                 new_alerts.append(s)
                 self._notified_ids.add(s.id)
         if new_alerts:
@@ -2746,7 +3006,8 @@ class MainWindow(QMainWindow):
         # "Ti sta chiamando": avviso immediato, distinto dall'alert normale
         if getattr(spot, "calling_me", False):
             self._notified_ids.add(spot.id)  # evita il doppio avviso da _check_alerts
-            self._notify_calling(spot)
+            if not self._is_hidden_call(spot.dx_call):
+                self._notify_calling(spot)
 
     def _on_wsjtx_status(self, info):
         self.wsjtx_last_status = info
@@ -2879,6 +3140,22 @@ class MainWindow(QMainWindow):
             if self.current_continent and self.data_source not in ("sota", "pota"):
                 filtered = [s for s in filtered if s.spotter_continent == self.current_continent]
 
+        if self.hidden_calls:
+            filtered = [s for s in filtered
+                        if not self._is_hidden_call(s.dx_call)]
+
+        query = self.search_edit.text().strip() if hasattr(self, "search_edit") else ""
+        if query:
+            filtered = [s for s in filtered if spot_matches_search(s, query)]
+
+        work_filter = (self.work_combo.currentData()
+                       if hasattr(self, "work_combo") else None)
+        if work_filter and self.adif is not None:
+            filtered = [s for s in filtered if matches_work_filter(
+                self.adif.status_for(s.dx_call, s.band,
+                                     getattr(s, "country", None)),
+                work_filter)]
+
         if self.new_spots_cb.isChecked():
             cutoff = datetime.now(timezone.utc) - timedelta(minutes=self.age_slider.value())
             filtered = [s for s in filtered if s.timestamp >= cutoff]
@@ -2907,6 +3184,17 @@ class MainWindow(QMainWindow):
         elif self.current_mode: parts.append(self.current_mode)
         if self.data_source not in ("wsjtx", "sota", "pota") and self.current_continent: parts.append(f"spotter {self.current_continent}")
         if self.new_spots_cb.isChecked(): parts.append(f"solo nuovi ({self.age_slider.value()}m)")
+        if hasattr(self, "search_edit") and self.search_edit.text().strip():
+            parts.append(f"ricerca \"{self.search_edit.text().strip()}\"")
+        if hasattr(self, "work_combo") and self.work_combo.currentData():
+            if self.adif is not None and self.adif.loaded:
+                parts.append(f"da lavorare: {self.work_combo.currentText()}")
+            else:
+                parts.append("da lavorare: log ADIF non caricato")
+        if getattr(self, "hidden_calls", None):
+            parts.append(f"{len(self.hidden_calls)} nascosti")
+        if getattr(self, "_map_offline", False):
+            parts.append("mappa offline")
         label = " / ".join(parts)
         
         age = f"{int(time.monotonic() - self.last_refresh_ts)}s fa" if self.last_refresh_ts else "—"

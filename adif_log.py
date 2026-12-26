@@ -29,6 +29,27 @@ NEW_BAND = "new_band"         # entità lavorata, ma non su questa banda
 NEW_CALL = "new_call"         # nominativo mai lavorato (entità/banda già a log)
 WORKED = "worked"             # già a log su questa banda
 
+# Filtro "Da lavorare" (combinabile con banda, modo, continente e ricerca)
+WORK_FILTERS = [
+    ("Tutti", None),
+    ("Nuovi DXCC", NEW_COUNTRY),
+    ("Nuova banda", NEW_BAND),
+    ("Nuovi nominativi", NEW_CALL),
+    ("Escludi B4", "not_worked"),
+]
+
+
+def matches_work_filter(status: Optional[str], work_filter: Optional[str]) -> bool:
+    """True se lo stato worked-before supera il filtro "Da lavorare".
+
+    Senza filtro o senza log ADIF caricato (status None) non nasconde nulla.
+    """
+    if not work_filter or status is None:
+        return True
+    if work_filter == "not_worked":
+        return status != WORKED
+    return status == work_filter
+
 
 def normalize_call(call: str) -> str:
     """Nominativo "base": toglie suffissi portatili e prefissi di paese.

@@ -523,17 +523,24 @@ _fake_pass = _SatPass(
     aos_azimuth=270.0, los_azimuth=80.0, max_azimuth=10.0)
 w._next_passes_soon = lambda: [_fake_pass]
 _plays = []
+_spoken = []
 _prev_play = w.alert_sounds.play
 w.alert_sounds.play = lambda kind="alert": _plays.append(kind)
+_prev_speak = w.alert_sounds.speak
+w.alert_sounds.speak = lambda text: _spoken.append(text)
 _prev_push_async = w.push_notifier.notify_async
 w.push_notifier.notify_async = lambda *a, **k: _plays.append("push")
 try:
     w._check_satellite_aos()
     assert len(_plays) == 2, "avviso AOS (suono+push) non emesso"
+    assert _spoken == ["Passaggio I. Esse. Esse. tra 5 minuti"], \
+        f"voce AOS non scandita bene: {_spoken}"
     w._check_satellite_aos()
     assert len(_plays) == 2, "avviso AOS ripetuto"
+    assert len(_spoken) == 1, "voce AOS ripetuta"
 finally:
     w.alert_sounds.play = _prev_play
+    w.alert_sounds.speak = _prev_speak
     w.push_notifier.notify_async = _prev_push_async
     del w._next_passes_soon
     if _prev_aos is None:
@@ -541,6 +548,102 @@ finally:
     else:
         _qs.setValue("satellites/aos_alerts", _prev_aos)
 assert w.aos_action is not None, "azione AOS mancante nel menu Satelliti"
+
+# Nomi dei satelliti pronunciabili (l'ISS non deve diventare "IS")
+from satellite_provider import spoken_satellite_name as _spk
+assert _spk("ISS (ZARYA)") == "I. Esse. Esse.", "ISS non scandita"
+assert _spk("SAUDISAT 1C (SO-50)") == "S O 50", "designazione SO-50 errata"
+assert _spk("FUNCUBE-1 (AO-73)") == "A O 73", "designazione AO-73 errata"
+assert _spk("RS-44 & BREEZE-KM R/B") == "R S 44", "secondo oggetto non scartato"
+assert _spk("METEOR M2") == "METEOR M 2", "M2 non separato"
+assert _spk("NOAA 15") == "N O A A 15", "NOAA non scandito"
+assert _spk("XW-3 (CAS-9)") == "C A S 9", "CAS-9 non scandito"
+assert _spk("KKS-1 (KISEKI)") == "K K S 1", "alias tra parentesi non gestito"
+assert _spk("") == "" and _spk(None) == "", "nome satellite vuoto errato"
+
+# Voce Piper: richieste ravvicinate non si sovrappongono e non si troncano
+import tempfile as _tf2, shutil as _sh2, time as _tm2, wave as _wave2
+from pathlib import Path as _Path2
+import alerts_audio as _aa
+from alerts_audio import AlertSounds as _AS
+_tmp_voice = _tf2.mkdtemp(prefix="dxcm_voice_")
+_prev_cache = _aa.piper_voice.CACHE_DIR
+_prev_avail = _aa.piper_voice.available
+_prev_engine_getter = _aa.piper_voice.get_engine
+_prev_play_ext = _AS._play_external
+_aa.piper_voice.CACHE_DIR = _Path2(_tmp_voice)
+_aa.piper_voice.available = lambda: True
+
+
+class _FakePiper:
+    def __init__(self):
+        self.calls = []
+
+    def synthesize(self, text, path, volume=1.0):
+        self.calls.append((text, str(path)))
+        _tm2.sleep(0.15)
+        with _wave2.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(b"\x00\x00" * 2205)
+        return True
+
+
+_fp = _FakePiper()
+_aa.piper_voice.get_engine = lambda: _fp
+_events = []
+
+
+class _FakeProc:
+    def __init__(self, path):
+        self.path = path
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        _events.append(("stop", self.path))
+
+
+def _fake_play(path):
+    _events.append(("play", path))
+    return _FakeProc(path)
+
+
+_AS._play_external = staticmethod(_fake_play)
+_asnd = _AS()
+_asnd._engine_name = "piper"
+try:
+    _asnd.speak("prima frase")
+    _asnd.speak("seconda frase")
+    _tm2.sleep(0.8)
+    _plays_v = [p for k, p in _events if k == "play"]
+    assert len(_plays_v) == 1, f"voci Piper sovrapposte: {_events}"
+    assert _plays_v[0].endswith("voice-2.wav"), \
+        f"riprodotta una richiesta superata: {_plays_v}"
+    assert _fp.calls and _fp.calls[-1][0] == "seconda frase", \
+        "sintesi della richiesta superata non scartata"
+    assert not os.path.exists(os.path.join(_tmp_voice, "voice-1.wav")), \
+        "WAV della richiesta superata non eliminato"
+    _asnd.speak("terza frase")
+    _tm2.sleep(0.6)
+    _plays_v = [p for k, p in _events if k == "play"]
+    assert len(_plays_v) == 2 and _plays_v[-1].endswith("voice-3.wav"), \
+        f"seconda frase Piper non riprodotta: {_events}"
+    assert ("stop", _plays_v[0]) in _events, \
+        "voce precedente non fermata prima della nuova"
+    assert _asnd._piper_proc is not None and \
+        _asnd._piper_proc.path.endswith("voice-3.wav"), "processo corrente errato"
+finally:
+    _asnd._stop_piper()
+    if hasattr(_asnd, "_piper_proc") and _asnd._piper_proc is not None:
+        _asnd._piper_proc.terminate()
+    _AS._play_external = staticmethod(_prev_play_ext)
+    _aa.piper_voice.get_engine = _prev_engine_getter
+    _aa.piper_voice.available = _prev_avail
+    _aa.piper_voice.CACHE_DIR = _prev_cache
+    _sh2.rmtree(_tmp_voice, ignore_errors=True)
 
 # Reply WSJT-X: parsing decodifica con campi grezzi e datagramma Reply
 import struct as _struct
@@ -808,6 +911,310 @@ finally:
     if _prev_xdg is not None:
         os.environ["XDG_DATA_HOME"] = _prev_xdg
 assert w.bridge_install_btn is not None, "pulsante ponte autonomo mancante"
+
+# ===== Gruppo 1: bande VHF/UHF, ricerca/nascosti, Da lavorare, clic mappa, mappa locale =====
+_g1_qs = _QS()
+from models import (BANDS as _G1_BANDS, BAND_COLORS as _G1_COLORS,
+                    band_from_freq as _g1_band, spot_matches_search as _g1_search)
+from adif_log import WORK_FILTERS as _G1_WORK, matches_work_filter as _g1_wmatch
+
+# 1) Bande 4 m, 2 m, 70 cm, 23 cm coerenti con nomi ADIF, colori e QSY
+assert ("4m", 70000, 70500) in _G1_BANDS, "banda 4m mancante"
+assert ("2m", 144000, 148000) in _G1_BANDS, "banda 2m mancante"
+assert ("70cm", 430000, 440000) in _G1_BANDS, "banda 70cm mancante"
+assert ("23cm", 1240000, 1300000) in _G1_BANDS, "banda 23cm mancante"
+assert _g1_band(70154.0) == "4m", "banda 4m non riconosciuta"
+assert _g1_band(144174.0) == "2m", "banda 2m non riconosciuta"
+assert _g1_band(432200.0) == "70cm", "banda 70cm non riconosciuta"
+assert _g1_band(1296100.0) == "23cm", "banda 23cm non riconosciuta"
+assert _g1_band(27185.0) == "?", "frequenza CB non deve essere banda radioamatoriale"
+for _bn, _bl, _bh in _G1_BANDS:
+    assert _bn in _G1_COLORS, f"colore mancante per {_bn}"
+assert main.QSY_PRESETS["FT8"]["2m"] == 144174.0, "QSY FT8 2m errato"
+assert main.QSY_PRESETS["CW"]["70cm"] == 432050.0, "QSY CW 70cm errato"
+assert ("2m", "FT8") in w.qsy_actions and ("70cm", "CW") in w.qsy_actions, \
+    "voci QSY VHF/UHF mancanti nel menu Radio"
+assert w._band_spoken("70cm") == "70 centimetri", "voce banda 70cm errata"
+assert w._band_spoken("2m") == "2 metri", "voce banda 2m errata"
+assert w._band_spoken("20m") == "20 metri", "voce banda 20m errata"
+
+# 2) QSY rifiutato fuori dalle bande radioamatoriali riconosciute
+_prev_rig_oob = {k: _g1_qs.value(k) for k in
+                 ("rig/enabled", "rig/host", "rig/port", "rig/set_mode")}
+_g1_qs.setValue("rig/enabled", True)
+_g1_qs.setValue("rig/host", "127.0.0.1")
+_g1_qs.setValue("rig/port", 4532)
+_g1_qs.setValue("rig/set_mode", True)
+
+
+class _G1OutOfBandSpot:
+    dx_call = "CB1X"
+    freq_khz = 27185.0
+    mode = "FM"
+
+
+try:
+    w._rig_busy = False
+    w._tune_radio(_G1OutOfBandSpot())
+    assert not w._rig_busy, "tentativo di sintonia fuori banda avviato"
+    assert "fuori dalle bande" in w.statusBar().currentMessage(), \
+        "QSY fuori banda non segnalato"
+finally:
+    for _k, _v in _prev_rig_oob.items():
+        if _v is None:
+            _g1_qs.remove(_k)
+        else:
+            _g1_qs.setValue(_k, _v)
+
+# 3) Ricerca testuale, nominativi nascosti e filtro "Da lavorare"
+_G1Spot = _RealSpot
+_g1_now = _dt.now(_tz.utc)
+_g1_it = _G1Spot(spotter="IZ0FIU", dx_call="IK1XYZ", freq_khz=14074.0,
+                 mode="FT8", comment="CQ JN45", timestamp=_g1_now,
+                 source="cluster", country="Italia", lat=41.9, lng=12.5)
+_g1_de = _G1Spot(spotter="DL1ABC", dx_call="DL1ABC", freq_khz=144174.0,
+                 mode="FT8", comment="CQ JO31", timestamp=_g1_now - _td(seconds=1),
+                 source="cluster", country="Germania")
+_g1_it2 = _G1Spot(spotter="IZ0FIU", dx_call="IK1XYZ", freq_khz=144174.0,
+                  mode="FT8", comment="CQ 2m", timestamp=_g1_now - _td(seconds=2),
+                  source="cluster", country="Italia")
+assert _g1_search(_g1_it, "ik1xyz italia 20m ft8"), "ricerca multi-parola errata"
+assert _g1_search(_g1_it, "14074"), "ricerca per frequenza errata"
+assert not _g1_search(_g1_it, "germania"), "ricerca troppo permissiva"
+assert _g1_search(_g1_de, "germania 2m"), "ricerca banda VHF errata"
+
+# Stato UI e QSettings da ripristinare dopo la prova
+_g1_prev = {
+    "all_spots": list(w.all_spots), "src": w.data_source,
+    "mode": w.current_mode, "cont": w.current_continent,
+    "bands": {n: cb.isChecked() for n, cb in w.band_checkboxes.items()},
+    "search": w.search_edit.text(), "work_idx": w.work_combo.currentIndex(),
+    "hidden": set(w.hidden_calls), "adif": w.adif,
+    "detail": w.current_spot_detail, "user_lat": w.user_lat,
+    "user_lng": w.user_lng, "unit": w.distance_unit,
+    "target": w.target_edit.text(), "target_info": w.target_info.text(),
+    "point": w.status_point.text(), "offline": getattr(w, "_map_offline", False),
+    "alert": w.alert_edit.text(), "notified": set(w._notified_ids),
+    "new_spots": w.new_spots_cb.isChecked(),
+    "hidden_qs": _g1_qs.value("filters/hidden_calls"),
+    "work_qs": _g1_qs.value("filters/work_filter"),
+    "target_qs": _g1_qs.value("user/target_locator"),
+    "alerts_qs": _g1_qs.value("alerts/list"),
+}
+_g1_fd, _g1_adi = tempfile.mkstemp(suffix=".adi")
+os.close(_g1_fd)
+with open(_g1_adi, "wb") as _fh:
+    _fh.write(b"<ADIF_VER:5>3.1.4<EOH>\n"
+              b"<CALL:6>IK1XYZ<BAND:3>20m<MODE:3>FT8<COUNTRY:5>Italy<EOR>\n"
+              b"<CALL:5>W1ABC<BAND:3>40m<MODE:3>FT8<EOR>\n")
+try:
+    for _cb in w.band_checkboxes.values():
+        _cb.blockSignals(True)
+        _cb.setChecked(True)
+        _cb.blockSignals(False)
+    w.data_source = "cluster"
+    w.current_mode = None
+    w.current_continent = None
+    w.new_spots_cb.blockSignals(True)
+    w.new_spots_cb.setChecked(False)
+    w.new_spots_cb.blockSignals(False)
+    w.all_spots = [_g1_it, _g1_de, _g1_it2]
+    w.hidden_calls = set()
+    w._search_timer.stop()
+    w.search_edit.blockSignals(True)
+    w.search_edit.setText("")
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True)
+    w.work_combo.setCurrentIndex(0)
+    w.work_combo.blockSignals(False)
+
+    # Ricerca su elenco e mappa
+    w.search_edit.setText("germania")
+    w._apply_search_now()
+    _visible = w._current_filtered_view()
+    assert _visible == [_g1_de], f"ricerca elenco errata: {_visible}"
+    assert w.spot_list.rowCount() == 1, "tabella non filtrata dalla ricerca"
+    assert "ricerca" in w.statusBar().currentMessage(), "ricerca assente nello stato"
+    w.search_edit.setText("")
+    w._apply_search_now()
+
+    # Nascondi nominativo (anche con suffisso portatile) e ripristino
+    w.hide_call("IK1XYZ/P")
+    assert "IK1XYZ" in w.hidden_calls, "nominativo non nascosto"
+    assert _g1_it not in w._current_filtered_view() and \
+        _g1_it2 not in w._current_filtered_view(), \
+        "spot del nominativo nascosto ancora visibile"
+    assert _g1_de in w._current_filtered_view(), "nascosto sbagliato"
+    assert "IK1XYZ" in [w.hidden_calls_list.item(i).text()
+                        for i in range(w.hidden_calls_list.count())], \
+        "elenco nominativi nascosti non aggiornato"
+    assert "IK1XYZ" in (_g1_qs.value("filters/hidden_calls", [], type=list) or []), \
+        "nominativi nascosti non salvati"
+    # Gli avvisi non devono scattare per un nominativo nascosto
+    w.alert_edit.setText("IK1XYZ")
+    w._notified_ids = set()
+    _g1_alerts = []
+    _orig_notify_alert = w._notify_alert
+    _orig_tray_show = w.tray_icon.showMessage
+    w._notify_alert = lambda *a, **k: _g1_alerts.append("alert")
+    w.tray_icon.showMessage = lambda *a, **k: None
+    try:
+        w._check_alerts()
+        assert not _g1_alerts, "avviso emesso per nominativo nascosto"
+        w.unhide_call("IK1XYZ")
+        w._check_alerts()
+        assert not _g1_alerts, "avviso arretrato per spot già visto"
+        w._notified_ids = set()
+        w._check_alerts()
+        assert len(_g1_alerts) == 1, "avviso mancante dopo il ripristino"
+    finally:
+        w._notify_alert = _orig_notify_alert
+        w.tray_icon.showMessage = _orig_tray_show
+
+    # Filtro "Da lavorare" con log ADIF temporaneo
+    _g1_log = AdifLog()
+    assert _g1_log.load(_g1_adi), "ADIF temporaneo Gruppo 1 non caricato"
+    assert _g1_wmatch(None, NEW_COUNTRY), \
+        "senza log il filtro non deve nascondere nulla"
+    w.adif = _g1_log
+    w.spot_list.set_adif_log(_g1_log)
+    _work_values = [w.work_combo.itemData(i) for i in range(w.work_combo.count())]
+    assert _work_values == [v for _lbl, v in _G1_WORK], "voci filtro Da lavorare errate"
+    _expect = {
+        NEW_COUNTRY: [_g1_de],
+        NEW_BAND: [_g1_it2],
+        "not_worked": [_g1_de, _g1_it2],
+    }
+    for _val, _exp in _expect.items():
+        _idx = w.work_combo.findData(_val)
+        assert _idx >= 0, f"voce filtro {_val} mancante"
+        w.work_combo.setCurrentIndex(_idx)
+        _got = list(w._current_filtered_view())
+        assert _got == _exp, f"filtro Da lavorare {_val} errato: {_got}"
+        assert _g1_qs.value("filters/work_filter", "", type=str) == _val, \
+            "filtro Da lavorare non salvato"
+    _idx = w.work_combo.findData("new_call")
+    w.work_combo.setCurrentIndex(_idx)
+    assert w._current_filtered_view() == [], "nuovi nominativi: atteso nessuno"
+    assert "da lavorare" in w.statusBar().currentMessage(), \
+        "filtro Da lavorare assente nello stato"
+    w.work_combo.setCurrentIndex(0)
+
+    # 4) Clic sulla mappa: coordinate, locator, distanza/azimut, rotta
+    from geo import latlon_to_maidenhead as _g1_l2m, maidenhead_to_latlon as _g1_m2l
+    assert _g1_l2m(41.9, 12.5, 6) == "JN61GV", "locator da coordinate errato"
+    assert _g1_l2m(41.9, 12.5, 4) == "JN61", "locator corto errato"
+    assert _g1_l2m(*_g1_m2l("JN45AA")) == "JN45AA", "conversione locator non inversa"
+    w.user_lat, w.user_lng = 41.9, 12.5
+    w.distance_unit = "km"
+    w._on_map_point_clicked(41.9, 12.5)
+    _p = w.status_point.text()
+    assert "41.90000" in _p and "12.50000" in _p and "JN61GV" in _p, \
+        f"punto mappa incompleto: {_p}"
+    assert "0 km" in _p and "az 0" in _p, f"distanza/azimut punto errati: {_p}"
+    w._on_map_point_clicked(40.0, 12.5)
+    _p = w.status_point.text()
+    assert "az 180" in _p, f"azimut sud errato: {_p}"
+
+    # Pulsante "Rotta verso" (arriva dal ponte JS)
+    w.target_edit.setText("")
+    w._on_target_changed()
+    w._on_map_target_requested("km04")
+    assert w.target_edit.text() == "KM04", "target non impostato dal clic mappa"
+    assert "KM04" in w.target_info.text(), "info rotta non aggiornata"
+    assert _g1_qs.value("user/target_locator", "", type=str) == "KM04", \
+        "target locator non salvato"
+    w._on_map_target_requested("BOH")
+    assert w.target_edit.text() == "KM04", "locator non valido accettato"
+
+    # Dettaglio: locator e azimut
+    w._show_spot_details(_g1_it)
+    assert w.lbl_locator.text() == "JN61GV", "locator assente nel dettaglio"
+    assert "az" in w.lbl_distance.text(), "azimut assente nel dettaglio"
+    w._on_map_offline_changed(True)
+    assert w._map_offline is True and "mappa offline" in w.statusBar().currentMessage(), \
+        "stato mappa offline non mostrato"
+    w._on_map_offline_changed(False)
+
+    # 5) Mappa autosufficiente: nessuna CDN, librerie e Natural Earth locali
+    import map_view as _mv
+    for _bad in ("unpkg.com", "cdn.jsdelivr"):
+        assert _bad not in _mv.HTML, f"CDN ancora presente nella mappa: {_bad}"
+    for _mark in ("QWebChannel", "setOfflineFallback", "WORLD_GEOJSON",
+                  "latLngToLocator", "L.markerClusterGroup", "leaflet-heat",
+                  "data:image/png;base64,"):
+        assert _mark in _mv.HTML, f"mappa locale incompleta: {_mark}"
+    assert "/*__" not in _mv.HTML, "placeholder non sostituito nell'HTML"
+    assert '"2m": "#7cfc00"' in _mv.HTML, "legenda bande non aggiornata"
+    _g1_vendor = ("leaflet/leaflet.js", "leaflet/leaflet.css",
+                  "leaflet.markercluster/leaflet.markercluster.js",
+                  "leaflet.markercluster/MarkerCluster.css",
+                  "leaflet.markercluster/MarkerCluster.Default.css",
+                  "leaflet.terminator/L.Terminator.min.js",
+                  "satellite.js/satellite.min.js",
+                  "leaflet.heat/leaflet-heat.js",
+                  "naturalearth/ne_110m_countries.geojson")
+    for _rel in _g1_vendor:
+        assert os.path.isfile(_mv._asset_path(os.path.join("vendor", _rel))), \
+            f"risorsa locale mancante: {_rel}"
+    import json as _json
+    _geo = _json.loads(open(_mv._asset_path(
+        "vendor/naturalearth/ne_110m_countries.geojson"), encoding="utf-8").read())
+    assert _geo.get("type") == "FeatureCollection" and \
+        len(_geo.get("features", [])) > 100, "GeoJSON Natural Earth non valido"
+    _spec = open("dxcluster_map.spec", encoding="utf-8").read()
+    assert "('vendor', 'vendor')" in _spec, \
+        "vendor non incluso nel pacchetto PyInstaller"
+    # Il ponte JS -> Python è collegato anche lato Python
+    assert hasattr(w.map, "point_clicked") and hasattr(w.map, "target_requested"), \
+        "segnali del ponte mappa mancanti"
+finally:
+    w._search_timer.stop()
+    w.all_spots = _g1_prev["all_spots"]
+    w.data_source = _g1_prev["src"]
+    w.current_mode = _g1_prev["mode"]
+    w.current_continent = _g1_prev["cont"]
+    for _n, _v in _g1_prev["bands"].items():
+        w.band_checkboxes[_n].blockSignals(True)
+        w.band_checkboxes[_n].setChecked(_v)
+        w.band_checkboxes[_n].blockSignals(False)
+    w.search_edit.blockSignals(True)
+    w.search_edit.setText(_g1_prev["search"])
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True)
+    w.work_combo.setCurrentIndex(_g1_prev["work_idx"])
+    w.work_combo.blockSignals(False)
+    w.hidden_calls = set(_g1_prev["hidden"])
+    w._persist_hidden_calls()
+    w.adif = _g1_prev["adif"]
+    w.spot_list.set_adif_log(w.adif)
+    w.current_spot_detail = _g1_prev["detail"]
+    w.user_lat, w.user_lng = _g1_prev["user_lat"], _g1_prev["user_lng"]
+    w.distance_unit = _g1_prev["unit"]
+    w.map.set_user_location(w.user_lat, w.user_lng)
+    w.map.set_distance_unit(w.distance_unit)
+    w.status_point.setText(_g1_prev["point"])
+    w._map_offline = _g1_prev["offline"]
+    w.alert_edit.setText(_g1_prev["alert"])
+    w._notified_ids = set(_g1_prev["notified"])
+    w.new_spots_cb.blockSignals(True)
+    w.new_spots_cb.setChecked(_g1_prev["new_spots"])
+    w.new_spots_cb.blockSignals(False)
+    w.target_edit.setText(_g1_prev["target"])
+    w._on_target_changed()
+    w.target_info.setText(_g1_prev["target_info"])
+    if _g1_prev["detail"] is None:
+        w._back_to_list()
+    for _key, _val in (("filters/hidden_calls", _g1_prev["hidden_qs"]),
+                       ("filters/work_filter", _g1_prev["work_qs"]),
+                       ("user/target_locator", _g1_prev["target_qs"]),
+                       ("alerts/list", _g1_prev["alerts_qs"])):
+        if _val is None:
+            _g1_qs.remove(_key)
+        else:
+            _g1_qs.setValue(_key, _val)
+    os.unlink(_g1_adi)
+    w._apply_filter()
 
 print(f"   versione {__version__} — interfaccia OK")
 EOF

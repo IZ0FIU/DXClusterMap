@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import List
@@ -14,6 +15,55 @@ class SatelliteTLE:
     name: str
     line1: str
     line2: str
+
+
+# Designazione tipo "AO-73", "RS15", "SO-50", "RS40S".
+_ORBIT_DESIGNATION_RE = re.compile(r"^[A-Z]{1,5}-?\d+[A-Z]?$")
+_TOKEN_DESIGNATION_RE = re.compile(r"^([A-Z]{1,5})-?(\d+)([A-Z]?)$")
+_ACRONYM_RE = re.compile(r"^[A-Z]{2,4}$")
+
+
+def spoken_satellite_name(name: str) -> str:
+    """Nome del satellite adatto alla sintesi vocale italiana.
+
+    I nomi TLE sono pensati per gli schermi, non per l'ascolto: contengono
+    sigle e designazioni OSCAR (es. ``ISS (ZARYA)``, ``SAUDISAT 1C (SO-50)``,
+    ``RS-44 & BREEZE-KM R/B``) che la voce italiana tende a impastare. Qui:
+    - l'ISS viene scandita con pause ("I. Esse. Esse.");
+    - si preferisce la designazione tra parentesi (``SO-50`` -> ``S O 50``);
+    - si scarta il secondo oggetto dopo ``&`` e le sigle descrittive;
+    - lettere e numeri delle designazioni vengono separati ("A O 73").
+    """
+    raw = " ".join(str(name or "").split())
+    if not raw:
+        return ""
+    if raw.upper().startswith("ISS"):
+        return "I. Esse. Esse."
+    primary = raw
+    match = re.search(r"\(([^)]+)\)", raw)
+    if match:
+        inside = match.group(1).strip().upper()
+        if _ORBIT_DESIGNATION_RE.fullmatch(inside):
+            primary = inside
+        else:
+            primary = raw[:match.start()] + " " + raw[match.end():]
+    # "RS-44 & BREEZE-KM R/B": basta il satellite principale
+    primary = primary.split("&")[0].strip()
+    out = []
+    for token in primary.split():
+        token = token.strip("()")
+        tm = _TOKEN_DESIGNATION_RE.fullmatch(token)
+        if tm:
+            letters, digits, tail = tm.groups()
+            piece = " ".join(letters) + " " + digits
+            if tail:
+                piece += " " + tail
+            out.append(piece)
+        elif _ACRONYM_RE.fullmatch(token):
+            out.append(" ".join(token))
+        else:
+            out.append(token)
+    return " ".join(out).strip()
 
 
 class SatelliteProvider:

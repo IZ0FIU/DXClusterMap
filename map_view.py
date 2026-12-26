@@ -1,12 +1,17 @@
 import base64
 import json
 import logging
+import os
 import re
+import sys
 
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QFile, QObject, QUrl, Signal, Slot
+from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings
 from PySide6.QtGui import QDesktopServices
+
+from models import BAND_COLORS
 
 log = logging.getLogger(__name__)
 
@@ -40,20 +45,82 @@ class ExternalLinkPage(QWebEnginePage):
         return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
 
-HTML = """<!DOCTYPE html>
+class MapBridge(QObject):
+    """Ponte QWebChannel JS -> Python per i clic sulla mappa."""
+
+    pointClicked = Signal(float, float)
+    targetRequested = Signal(str)
+    offlineModeChanged = Signal(bool)
+
+    @Slot(float, float)
+    def mapClicked(self, lat, lng):
+        self.pointClicked.emit(float(lat), float(lng))
+
+    @Slot(str)
+    def setTarget(self, locator):
+        self.targetRequested.emit(str(locator))
+
+    @Slot(bool)
+    def setOffline(self, offline):
+        self.offlineModeChanged.emit(bool(offline))
+
+
+def _asset_path(name: str) -> str:
+    """Percorso di una risorsa, sia in sviluppo sia nel pacchetto PyInstaller."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def _vendor_text(rel_path: str) -> str:
+    path = _asset_path(os.path.join("vendor", rel_path))
+    with open(path, encoding="utf-8") as fh:
+        return fh.read()
+
+
+def _inline_css(rel_path: str) -> str:
+    """Legge un CSS locale e incorpora le immagini url(...) come data URI."""
+    css = _vendor_text(rel_path)
+    css_dir = os.path.dirname(_asset_path(os.path.join("vendor", rel_path)))
+
+    def repl(match):
+        raw = match.group(1).strip().strip("'\"")
+        if not raw or raw.startswith(("data:", "#", "http:", "https:")):
+            return match.group(0)
+        local = os.path.join(css_dir, raw)
+        if not os.path.isfile(local):
+            return match.group(0)
+        mime = "image/png" if raw.lower().endswith(".png") else "application/octet-stream"
+        with open(local, "rb") as fh:
+            b64 = base64.b64encode(fh.read()).decode("ascii")
+        return f"url(data:{mime};base64,{b64})"
+
+    return re.sub(r"url\(([^)]+)\)", repl, css)
+
+
+def _qwebchannel_js() -> str:
+    """Sorgente di qwebchannel.js fornito da Qt (risorsa interna)."""
+    f = QFile(":/qtwebchannel/qwebchannel.js")
+    if not f.open(QFile.OpenModeFlag.ReadOnly):
+        return ""
+    try:
+        return bytes(f.readAll()).decode("utf-8", errors="replace")
+    finally:
+        f.close()
+
+
+def _safe_js(text: str) -> str:
+    """Evita che il contenuto chiuda prematuramente il tag <script>."""
+    return text.replace("</script", "<\\/script")
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
 <html>
 <head>
   <meta charset="utf-8">
-  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.css" />
-  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.4.1/dist/MarkerCluster.Default.css" />
-
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="https://unpkg.com/leaflet.markercluster@1.4.1/dist/leaflet.markercluster.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@joergdietrich/leaflet.terminator@1.1.0/L.Terminator.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/satellite.js@5.0.0/dist/satellite.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/leaflet.heat@0.2.0/dist/leaflet-heat.js"></script>
-
+  <style>
+/*__LEAFLET_CSS__*/
+/*__CLUSTER_CSS__*/
+  </style>
   <style>
     html, body, #map { height: 100%; margin: 0; }
 
@@ -69,6 +136,10 @@ HTML = """<!DOCTYPE html>
     .dark-popup .country { color: #ccc; }
     .popup-link { color: inherit; text-decoration: underline; font-weight: bold; }
     .popup-link:hover { text-decoration: none; color: #0a5; }
+    .popup-btn { margin-top: 6px; padding: 4px 10px; border-radius: 5px;
+                 border: 1px solid #00a5ff; background: #00a5ff; color: #06121c;
+                 font-weight: bold; cursor: pointer; font-size: 12px; }
+    .popup-btn:hover { filter: brightness(1.08); }
 
     /* --- LEGENDA BANDE (12) --- */
     #legend {
@@ -85,6 +156,17 @@ HTML = """<!DOCTYPE html>
     #legend.dark { background: rgba(40,40,40,0.92); border-color: #555; }
     #legend.dark h4 { color: #ccc; }
     #legend.dark .row { color: #ccc; }
+
+    /* --- AVVISO MAPPA OFFLINE --- */
+    #offline-note {
+      position: absolute; top: 76px; left: 10px; z-index: 1000;
+      display: none; background: rgba(255,255,255,0.92); color: #333;
+      border: 1px solid #bbb; border-radius: 6px; padding: 4px 8px;
+      font-size: 11px; box-shadow: 0 1px 5px rgba(0,0,0,0.25);
+    }
+    body.dark-popups #offline-note {
+      background: rgba(40,40,40,0.92); color: #ccc; border-color: #555;
+    }
 
     /* --- POPUP SCURI (9) --- */
     body.dark-popups .leaflet-popup-content-wrapper,
@@ -108,6 +190,17 @@ HTML = """<!DOCTYPE html>
 <body>
   <div id="map"></div>
   <div id="legend"><h4>Bande</h4></div>
+  <div id="offline-note">Mappa offline — confini Natural Earth</div>
+  <script>
+/*__WEBCHANNEL_JS__*/
+  </script>
+  <script>
+/*__LEAFLET_JS__*/
+/*__CLUSTER_JS__*/
+/*__TERMINATOR_JS__*/
+/*__SATELLITE_JS__*/
+/*__HEAT_JS__*/
+  </script>
   <script>
     // ---------- SICUREZZA: utilità ----------
     // Canale dati sicuro: Python invia base64(JSON), qui decodifichiamo e facciamo JSON.parse.
@@ -141,6 +234,19 @@ HTML = """<!DOCTYPE html>
       return '<a href="https://www.qrz.com/db/' + encodeURIComponent(c) + '" class="popup-link">' + esc(c) + '</a>';
     }
 
+    // ---------- PONTE VERSO PYTHON (QWebChannel) ----------
+    let bridge = null;
+    function initBridge() {
+      try {
+        if (typeof QWebChannel === "undefined" || !window.qt || !qt.webChannelTransport) return;
+        new QWebChannel(qt.webChannelTransport, function(channel) {
+          bridge = channel.objects.dxcm || null;
+        });
+      } catch (e) { console.error("QWebChannel:", e); }
+    }
+    initBridge();
+    window.addEventListener('load', function() { if (!bridge) initBridge(); });
+
     const map = L.map('map', {worldCopyJump: true}).setView([30, 10], 2);
 
     // --- LAYER MAPPE ---
@@ -154,28 +260,93 @@ HTML = """<!DOCTYPE html>
     let currentLayer = lightLayer;
     lightLayer.addTo(map);
 
+    // --- FALLBACK VETTORIALE LOCALE (Natural Earth) ---
+    // Se nessun tassello arriva (offline o rete bloccata), disegniamo i
+    // confini dei paesi inclusi nel pacchetto: la mappa resta utilizzabile.
+    const WORLD_GEOJSON = /*__WORLD_GEOJSON__*/;
+    map.createPane('nePane');
+    const nePane = map.getPane('nePane');
+    if (nePane) nePane.style.zIndex = 350;
+
+    let fallbackLayer = null;
+    let fallbackActive = false;
+    let lastTileLoad = 0;
+    let tileErrors = 0;
+    let offlineWatchTimer = null;
+
+    function fallbackStyle() {
+      const dark = document.body.classList.contains('dark-popups');
+      return { color: dark ? '#5a6070' : '#b9b3a6', weight: 0.7,
+               fillColor: dark ? '#30323a' : '#ece9e1', fillOpacity: 1 };
+    }
+
+    function setOfflineFallback(active) {
+      active = !!active;
+      if (active === fallbackActive) return;
+      fallbackActive = active;
+      if (active) {
+        if (!fallbackLayer) {
+          fallbackLayer = L.geoJSON(WORLD_GEOJSON, {
+            pane: 'nePane', style: fallbackStyle, interactive: false
+          });
+        }
+        fallbackLayer.addTo(map);
+        fallbackLayer.setStyle(fallbackStyle());
+        if (fallbackLayer.bringToBack) fallbackLayer.bringToBack();
+      } else if (fallbackLayer && map.hasLayer(fallbackLayer)) {
+        map.removeLayer(fallbackLayer);
+      }
+      const note = document.getElementById('offline-note');
+      if (note) note.style.display = active ? 'block' : 'none';
+      if (bridge && bridge.setOffline) bridge.setOffline(active);
+    }
+
+    function startOfflineWatch() {
+      if (offlineWatchTimer) clearTimeout(offlineWatchTimer);
+      const startedAt = Date.now();
+      offlineWatchTimer = setTimeout(function() {
+        if (lastTileLoad < startedAt) setOfflineFallback(true);
+      }, 6000);
+    }
+
+    function wireTileLayer(layer) {
+      layer.on('tileload', function() {
+        lastTileLoad = Date.now();
+        tileErrors = 0;
+        setOfflineFallback(false);
+      });
+      layer.on('tileerror', function() {
+        tileErrors += 1;
+        if (tileErrors >= 3 && (lastTileLoad === 0 || Date.now() - lastTileLoad > 8000)) {
+          setOfflineFallback(true);
+        }
+      });
+    }
+    wireTileLayer(lightLayer);
+    wireTileLayer(darkLayer);
+    startOfflineWatch();
+
     window.setTheme = function(isDark) {
       if (isDark && currentLayer !== darkLayer) {
         map.removeLayer(currentLayer); darkLayer.addTo(map); currentLayer = darkLayer;
+        lastTileLoad = 0; tileErrors = 0; startOfflineWatch();
       } else if (!isDark && currentLayer !== lightLayer) {
         map.removeLayer(currentLayer); lightLayer.addTo(map); currentLayer = lightLayer;
+        lastTileLoad = 0; tileErrors = 0; startOfflineWatch();
       }
       var lg = document.getElementById('legend');
       if (lg) lg.className = isDark ? 'dark' : '';
       // Tema scuro anche per i popup di Leaflet (9)
       document.body.classList.toggle('dark-popups', !!isDark);
+      if (fallbackLayer) fallbackLayer.setStyle(fallbackStyle());
     };
 
     // --- LEGENDA BANDE (12) ---
-    var BAND_COLORS_LEGEND = {
-      "160m": "#8b0000", "80m": "#b22222", "60m": "#ff4500",
-      "40m": "#ff8c00", "30m": "#ffd700", "20m": "#32cd32",
-      "17m": "#00ced1", "15m": "#1e90ff", "12m": "#9370db",
-      "10m": "#ff69b4", "6m": "#ff1493"
-    };
+    var BAND_COLORS_LEGEND = /*__BAND_COLORS__*/;
     (function buildLegend() {
       var lg = document.getElementById('legend');
       for (var band in BAND_COLORS_LEGEND) {
+        if (band === "?") continue;
         var row = document.createElement('div');
         row.className = 'row';
         row.innerHTML = '<span class="swatch" style="background:' + BAND_COLORS_LEGEND[band] + '"></span>' + band;
@@ -236,6 +407,31 @@ HTML = """<!DOCTYPE html>
     window.setDistanceUnit = function(unit) {
       distanceUnit = unit;
     };
+
+    // Locator Maidenhead 4/6 caratteri calcolato nel browser (stessa formula
+    // di geo.latlon_to_maidenhead lato Python).
+    function latLngToLocator(lat, lng, precision) {
+      precision = precision || 6;
+      lat = Math.max(-90, Math.min(89.999999, lat));
+      lng = ((lng + 180) % 360 + 360) % 360 - 180;
+      lng = Math.min(179.999999, lng);
+      const A = 65; // 'A'
+      const lonField = Math.floor((lng + 180) / 20);
+      const latField = Math.floor((lat + 90) / 10);
+      let lonRem = (lng + 180) - lonField * 20;
+      let latRem = (lat + 90) - latField * 10;
+      const lonSq = Math.min(9, Math.max(0, Math.floor(lonRem / 2)));
+      const latSq = Math.min(9, Math.max(0, Math.floor(latRem / 1)));
+      let loc = String.fromCharCode(A + lonField) + String.fromCharCode(A + latField) + lonSq + latSq;
+      if (precision >= 6) {
+        lonRem -= lonSq * 2;
+        latRem -= latSq * 1;
+        const lonSub = Math.min(23, Math.max(0, Math.floor(lonRem / (2 / 24))));
+        const latSub = Math.min(23, Math.max(0, Math.floor(latRem / (1 / 24))));
+        loc += String.fromCharCode(A + lonSub) + String.fromCharCode(A + latSub);
+      }
+      return loc.slice(0, precision);
+    }
 
     function clearPath() {
       if (pathLine) {
@@ -368,15 +564,16 @@ HTML = """<!DOCTYPE html>
       } catch (e) { console.error("Errore heatmap:", e); }
     };
 
-    function getDistanceHtml(s) {
+    // Distanza (km/mi) e azimuth iniziale dalla stazione dell'operatore.
+    function formatDistanceAz(lat, lng) {
       if (userLat === null || userLng === null) return null;
       const R = 6371.0;
       const phi1 = userLat * Math.PI / 180;
-      const phi2 = s.lat * Math.PI / 180;
-      const dphi = (s.lat - userLat) * Math.PI / 180;
-      const dlambda = (s.lng - userLng) * Math.PI / 180;
+      const phi2 = lat * Math.PI / 180;
+      const dphi = (lat - userLat) * Math.PI / 180;
+      const dlambda = (lng - userLng) * Math.PI / 180;
       const a = Math.sin(dphi/2)**2 + Math.cos(phi1) * Math.cos(phi2) * Math.sin(dlambda/2)**2;
-      let dist = 2 * R * Math.asin(Math.sqrt(a));
+      let dist = 2 * R * Math.asin(Math.sqrt(Math.min(1, a)));
 
       const y = Math.sin(dlambda) * Math.cos(phi2);
       const x = Math.cos(phi1) * Math.sin(phi2) - Math.sin(phi1) * Math.cos(phi2) * Math.cos(dlambda);
@@ -389,6 +586,61 @@ HTML = """<!DOCTYPE html>
       }
       return `${dist.toFixed(0)} ${unitStr} — az ${az.toFixed(0)}°`;
     }
+
+    function getDistanceHtml(s) {
+      return formatDistanceAz(s.lat, s.lng);
+    }
+
+    // --- CLIC SULLA MAPPA: coordinate, locator, distanza e rotta ---
+    let clickMarker = null;
+
+    function pointInfoHtml(lat, lng) {
+      const loc = latLngToLocator(lat, lng, 6);
+      let html =
+        '<b>Punto sulla mappa</b><br>' +
+        '<span class="coords">' + esc(lat.toFixed(5)) + '°, ' + esc(lng.toFixed(5)) + '°</span><br>' +
+        'Locator: <b>' + esc(loc) + '</b>';
+      const distHtml = formatDistanceAz(lat, lng);
+      if (distHtml) {
+        html += '<div class="dist">↔ ' + esc(distHtml) + '</div>';
+      }
+      html += '<div><button type="button" class="popup-btn route-btn">Rotta verso</button></div>';
+      return html;
+    }
+
+    window.routeToLocator = function(loc) {
+      if (bridge && bridge.setTarget) {
+        bridge.setTarget(String(loc || "").toUpperCase());
+        return true;
+      }
+      return false;
+    };
+
+    map.on('click', function(e) {
+      const lat = e.latlng.lat;
+      const lng = e.latlng.lng;
+      if (clickMarker) {
+        clickMarker.setLatLng([lat, lng]);
+      } else {
+        clickMarker = L.circleMarker([lat, lng], {
+          radius: 6, weight: 2, color: '#00a5ff',
+          fillColor: '#00a5ff', fillOpacity: 0.35
+        }).addTo(map);
+      }
+      clearPath();
+      clickMarker.unbindPopup();
+      clickMarker.bindPopup(pointInfoHtml(lat, lng));
+      clickMarker.openPopup();
+      const popupEl = clickMarker.getPopup() && clickMarker.getPopup().getElement();
+      const btn = popupEl && popupEl.querySelector('.route-btn');
+      if (btn) {
+        btn.addEventListener('click', function(ev) {
+          ev.preventDefault();
+          window.routeToLocator(latLngToLocator(lat, lng, 6));
+        });
+      }
+      if (bridge && bridge.mapClicked) bridge.mapClicked(lat, lng);
+    });
 
     // --- MARKER E CLUSTER ---
     const clusterGroup = L.markerClusterGroup({
@@ -614,11 +866,50 @@ HTML = """<!DOCTYPE html>
 """
 
 
+def _build_html() -> str:
+    """Compone l'HTML della mappa con tutte le librerie locali incorporate."""
+    legend_colors = {k: v for k, v in BAND_COLORS.items() if k != "?"}
+    world_geojson = _safe_js(_vendor_text("naturalearth/ne_110m_countries.geojson"))
+    replacements = {
+        "/*__LEAFLET_CSS__*/": _inline_css("leaflet/leaflet.css"),
+        "/*__CLUSTER_CSS__*/": (
+            _inline_css("leaflet.markercluster/MarkerCluster.css") + "\n" +
+            _inline_css("leaflet.markercluster/MarkerCluster.Default.css")
+        ),
+        "/*__WEBCHANNEL_JS__*/": _safe_js(_qwebchannel_js()),
+        "/*__LEAFLET_JS__*/": _safe_js(_vendor_text("leaflet/leaflet.js")),
+        "/*__CLUSTER_JS__*/": _safe_js(_vendor_text("leaflet.markercluster/leaflet.markercluster.js")),
+        "/*__TERMINATOR_JS__*/": _safe_js(_vendor_text("leaflet.terminator/L.Terminator.min.js")),
+        "/*__SATELLITE_JS__*/": _safe_js(_vendor_text("satellite.js/satellite.min.js")),
+        "/*__HEAT_JS__*/": _safe_js(_vendor_text("leaflet.heat/leaflet-heat.js")),
+        "/*__BAND_COLORS__*/": json.dumps(legend_colors),
+        "/*__WORLD_GEOJSON__*/": world_geojson,
+    }
+    html = HTML_TEMPLATE
+    for token, content in replacements.items():
+        html = html.replace(token, content)
+    return html
+
+
+HTML = _build_html()
+
+
 class MapView(QWebEngineView):
+    point_clicked = Signal(float, float)
+    target_requested = Signal(str)
+    offline_changed = Signal(bool)
+
     def __init__(self):
         super().__init__()
         self.setPage(ExternalLinkPage(self))
         self._apply_security_settings()
+        self._bridge = MapBridge(self)
+        self._channel = QWebChannel(self)
+        self._channel.registerObject("dxcm", self._bridge)
+        self.page().setWebChannel(self._channel)
+        self._bridge.pointClicked.connect(self.point_clicked)
+        self._bridge.targetRequested.connect(self.target_requested)
+        self._bridge.offlineModeChanged.connect(self.offline_changed)
         self.setHtml(HTML, QUrl("https://spothole.app/"))
 
     def _apply_security_settings(self):

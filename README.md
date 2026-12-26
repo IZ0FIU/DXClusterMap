@@ -100,14 +100,21 @@ python3 -m venv .venv
   dell'AOS dei satelliti selezionati (anche via push, se attive)
 - **Worked-before da log ADIF** — legge `wsjtx_log.adi`, marca **B4** gli spot
   già a log e segnala **NUOVO** (nuova entità DXCC) e **BANDA** (nuova banda);
-  ricarica automatica quando WSJT-X aggiorna il log
+  copre le bande da 160 m a 23 cm (4 m, 2 m, 70 cm incluse) e si ricarica
+  automaticamente quando WSJT-X aggiorna il log
 - **Avvisi sonori e vocali** — suoni distinti per alert, nuovo DXCC e
   "ti sta chiamando" (decodifiche WSJT-X col proprio nominativo), con sintesi
   vocale e notifica di sistema
-- **Filtri** — bande, modo, continente dello spotter, età degli spot, satellite,
-  nominativi in alert e rotta verso un locator target
+- **Filtri** — bande (160 m–23 cm), modo, continente dello spotter, età degli
+  spot, satellite, nominativi in alert, **ricerca testuale** (DX, spotter,
+  paese, commento, banda, modo), **nominativi nascosti** e filtro **Da
+  lavorare** (nuovi DXCC, nuova banda, nuovi nominativi, escludi B4)
 - **Mappa** — grayline, heatmap, legenda bande, distanza e bearing dal proprio
-  locator, rotta a grande cerchio verso il target
+  locator, rotta a grande cerchio verso il target; **clic su un punto** per
+  coordinate, locator Maidenhead, distanza/azimut e **Rotta verso**. Leaflet
+  e i plugin sono inclusi nel pacchetto (nessuna CDN): se i tasselli non si
+  caricano, compare il fallback vettoriale locale con i confini **Natural
+  Earth**
 - **Interfaccia** — tema scuro/chiaro, dock spostabili, orologio UTC nella
   barra di stato, icona nel system tray
 - **Impostazioni a schede** — un unico dialogo con sezioni *Stazione*, *Log
@@ -144,6 +151,29 @@ Il file viene ricaricato automaticamente quando cambia; puoi forzare la
 rilettura con `F9`. Lo stato è visibile anche nel **Dettaglio stazione** e
 nelle statistiche del log.
 
+### Ricerca, nominativi nascosti e filtro “Da lavorare”
+
+Sopra l'elenco degli spot trovi il campo di **ricerca** (`Ctrl+Shift+F`) e il
+filtro **Da lavorare**:
+
+- la ricerca accetta più parole (devono comparire tutte) e guarda nominativo,
+  spotter, paese, commento, banda, modo e frequenza;
+- **Da lavorare** filtra in base al log ADIF: *Nuovi DXCC*, *Nuova banda*,
+  *Nuovi nominativi* oppure *Escludi B4*; se il log non è caricato non nasconde
+  nulla;
+- per **nascondere un nominativo** fai clic destro su uno spot nell'elenco e
+  scegli *Nascondi nominativo*, oppure usa il pulsante nel pannello Dettaglio.
+  Gli spot nascosti spariscono da elenco, mappa e avvisi; l'elenco è
+  gestibile da *Impostazioni → Filtri → Nominativi nascosti*; eventuali
+  suffissi portatili come `/P` vengono normalizzati.
+
+### Clic sulla mappa
+
+Cliccando un punto libero della mappa compare un popup con coordinate,
+**locator Maidenhead**, distanza e azimut dalla tua stazione e il pulsante
+**Rotta verso** (imposta il target e disegna la rotta a grande cerchio). Le
+stesse informazioni del punto restano nella barra di stato.
+
 ## Avvisi sonori e vocali
 
 In *Impostazioni → Avvisi* puoi attivare suono e voce, regolare il volume e
@@ -155,6 +185,11 @@ usare **Prova**.
   rallentato per essere più comprensibile), oppure la voce di sistema
 - Se Piper non è disponibile, la voce usa `QtTextToSpeech` (motore
   `speechd`) e in ultima istanza `spd-say`/`espeak-ng`
+- I nomi dei satelliti vengono adattati alla voce: l'ISS è scandita
+  chiaramente ("I. Esse. Esse."), le designazioni OSCAR come `SO-50` o
+  `AO-73` vengono lette lettera per lettera; più passaggi imminenti sono
+  letti in un'unica frase e una nuova voce non si sovrappone mai alla
+  precedente
 - "Ti sta chiamando" riconosce le decodifiche WSJT-X indirizzate al tuo
   nominativo (es. `W1ABC IZ0FIU -10`) e mostra anche una notifica di sistema
 - Il campo **Nominativo** in *Impostazioni* è usato per questo controllo; se
@@ -185,7 +220,7 @@ può sintonizzare la radio:
 - **doppio clic** su uno spot della lista, oppure pulsante **📻 Sintonizza
   radio** nel pannello Dettaglio;
 - **QSY rapidi** dal menu **Radio → QSY rapidi**: frequenze FT8/FT4/CW
-  preimpostate per banda, con un clic;
+  preimpostate per banda, comprese 4 m, 2 m e 70 cm, con un clic;
 - in modalità WSJT-X il doppio clic su una decodifica invia anche il
   **Reply** a WSJT-X (come doppio clic nella sua finestra Band Activity:
   imposta il bersaglio della QSO), se l'opzione è attiva in
@@ -218,8 +253,9 @@ un secondo programma non può usarla: è il caso in cui va spostato su
 “Hamlib NET rigctl”.
 
 Per sicurezza la frequenza **non viene cambiata mentre la radio trasmette**
-(viene letto il PTT) e le operazioni hanno un timeout breve: se la radio è
-spenta o scollegata l'app avvisa senza bloccarsi.
+(viene letto il PTT), le frequenze fuori dalle bande radioamatoriali
+riconosciute vengono rifiutate e le operazioni hanno un timeout breve: se la
+radio è spenta o scollegata l'app avvisa senza bloccarsi.
 
 ## Aggiornamenti
 
@@ -239,6 +275,7 @@ per questa versione”.
 | `F11` | Mappa a tutto schermo |
 | `Esc` | Torna alla lista / esci da tutto schermo |
 | `Ctrl+F` | Vai al campo Avvisi |
+| `Ctrl+Shift+F` | Vai al campo di ricerca dell'elenco |
 
 ## Primo avvio
 

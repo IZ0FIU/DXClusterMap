@@ -25,6 +25,31 @@ def maidenhead_to_latlon(locator: str) -> tuple[float, float]:
     return lat + (1.0 / 24.0) / 2.0, lon + (2.0 / 24.0) / 2.0
 
 
+def latlon_to_maidenhead(lat: float, lng: float, precision: int = 6) -> str:
+    """Locator Maidenhead (4 o 6 caratteri) del punto (lat, lng)."""
+    lat = max(-90.0, min(90.0, float(lat)))
+    lng = ((float(lng) + 180.0) % 360.0) - 180.0
+    # Ai bordi estremi evita indici fuori intervallo (es. lat = 90).
+    lat = min(lat, 89.999999)
+    lng = min(lng, 179.999999)
+    a = ord("A")
+
+    lon_field = int((lng + 180.0) // 20.0)
+    lat_field = int((lat + 90.0) // 10.0)
+    lon_rem = (lng + 180.0) - lon_field * 20.0
+    lat_rem = (lat + 90.0) - lat_field * 10.0
+    lon_sq = min(9, int(lon_rem // 2.0))
+    lat_sq = min(9, int(lat_rem // 1.0))
+    loc = chr(a + lon_field) + chr(a + lat_field) + str(lon_sq) + str(lat_sq)
+    if precision >= 6:
+        lon_rem -= lon_sq * 2.0
+        lat_rem -= lat_sq * 1.0
+        lon_sub = min(23, max(0, int(lon_rem // (2.0 / 24.0))))
+        lat_sub = min(23, max(0, int(lat_rem // (1.0 / 24.0))))
+        loc += chr(a + lon_sub) + chr(a + lat_sub)
+    return loc[:precision]
+
+
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Distanza in km tra due punti sulla sfera (formula di Haversine)."""
     R = 6371.0

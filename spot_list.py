@@ -1,7 +1,7 @@
 from PySide6.QtCore import QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont
-from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QTableWidget,
-                               QTableWidgetItem)
+from PySide6.QtWidgets import (QAbstractItemView, QHeaderView, QMenu,
+                               QTableWidget, QTableWidgetItem)
 
 from adif_log import NEW_BAND, NEW_CALL, NEW_COUNTRY, WORKED
 from models import spot_matches_alert
@@ -26,6 +26,8 @@ LOG_TIP = {
 class SpotList(QTableWidget):
     spot_selected = Signal(object)
     spot_activated = Signal(object)
+    spot_hide_requested = Signal(object)
+    spot_search_requested = Signal(str)
 
     def __init__(self):
         super().__init__(0, len(COLUMNS))
@@ -75,6 +77,8 @@ class SpotList(QTableWidget):
         self._adif = None
         self.cellClicked.connect(self._on_cell_clicked)
         self.cellDoubleClicked.connect(self._on_cell_double_clicked)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._on_context_menu)
 
     def set_alerts(self, entries):
         """Imposta le voci di alert (prefissi, '@banda') per l'evidenziazione (20)."""
@@ -232,3 +236,20 @@ class SpotList(QTableWidget):
         spot = self._spot_at_row(row)
         if spot is not None:
             self.spot_activated.emit(spot)
+
+    def _on_context_menu(self, pos):
+        """Menu contestuale su uno spot: nascondi nominativo o cerca."""
+        row = self.rowAt(pos.y())
+        spot = self._spot_at_row(row)
+        if spot is None:
+            return
+        menu = QMenu(self)
+        act_hide = menu.addAction(
+            f"🚫 Nascondi nominativo {spot.dx_call}")
+        act_hide.triggered.connect(
+            lambda _checked=False, s=spot: self.spot_hide_requested.emit(s))
+        act_search = menu.addAction(f"🔎 Cerca {spot.dx_call}")
+        act_search.triggered.connect(
+            lambda _checked=False, c=spot.dx_call:
+            self.spot_search_requested.emit(c))
+        menu.exec(self.viewport().mapToGlobal(pos))
