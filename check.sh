@@ -13,7 +13,9 @@ echo "→ 1/2 Compilazione di tutti i moduli Python…"
 echo "   OK"
 
 echo "→ 2/2 Smoke test interfaccia (offscreen)…"
-QT_QPA_PLATFORM=offscreen "$PY" - <<'EOF'
+QT_QPA_PLATFORM=offscreen QTWEBENGINE_DISABLE_SANDBOX=1 \
+QTWEBENGINE_CHROMIUM_FLAGS="--disable-gpu --no-sandbox --in-process-gpu" \
+"$PY" - <<'EOF'
 import sys
 sys.path.insert(0, ".")
 from PySide6.QtWidgets import QApplication
@@ -32,7 +34,9 @@ w.show()
 assert w.dock_spot is not None, "dock Spot mancante"
 assert w.dock_detail is not None, "dock Dettaglio mancante"
 assert w.menuBar().actions(), "menubar vuota"
-assert w.source_combo.count() >= 3, "sorgenti mancanti"
+assert w.source_combo.count() >= 7, "sorgenti mancanti"
+assert w.source_combo.findData("dxcluster") >= 0, "sorgente DX Cluster mancante"
+assert w.source_combo.findData("wwff") >= 0, "sorgente WWFF mancante"
 assert w.band_checkboxes, "menu bande vuoto"
 assert w.spot_list is not None, "lista spot mancante"
 assert w.map is not None, "mappa mancante"
@@ -47,8 +51,8 @@ assert w.voice_engine_status.text(), "stato voce vuoto"
 
 # Impostazioni a schede laterali e menu riorganizzato
 assert set(w.settings_pages) == {
-    "stazione", "adif", "avvisi", "filtri", "radio", "sorgenti",
-    "aggiornamenti"}, "pagine impostazioni mancanti"
+    "stazione", "adif", "avvisi", "filtri", "radio", "cluster",
+    "sorgenti", "aggiornamenti"}, "pagine impostazioni mancanti"
 assert w.settings_stack.count() == len(w.settings_pages), \
     "schede impostazioni non allineate"
 w._show_settings_page("radio")
@@ -1214,6 +1218,640 @@ finally:
         else:
             _g1_qs.setValue(_key, _val)
     os.unlink(_g1_adi)
+    w._apply_filter()
+
+# ===== Lotto A: DX Cluster telnet, invio spot manuale, WWFF =====
+from cluster_client import (
+    ClusterClient as _CC, SpotRateLimiter as _SRL,
+    validate_spot_input as _vspot, parse_dx_line as _pdx,
+    dx_line_to_spot as _dxspot, normalize_host_port as _nhp,
+    strip_telnet as _stt, is_skimmer_source as _iss,
+    get_cluster_config as _gcc,
+)
+
+# Parser: righe DX de valide, bordi/spazi, mode, skimmer; righe anomale escluse
+_p = _pdx("DX de W3LPL-#:     14025.0  K1ABC        CW  12 dB 20 WPM")
+assert _p and _p["spotter"] == "W3LPL-#" and _p["dx_call"] == "K1ABC" \
+    and _p["freq_khz"] == 14025.0 and _p["mode"] == "CW", "parser DX errato"
+_p2 = _pdx("DX de IZ1ABC: 14074,0 IK1XYZ/P FT8 -10 dB")
+assert _p2 and _p2["freq_khz"] == 14074.0 and _p2["dx_call"] == "IK1XYZ/P" \
+    and _p2["mode"] == "FT8", "parser DX con virgola/suffisso errato"
+assert _pdx("DX de SPOTTER: 14074.0 <script> x") is None, \
+    "nominativo non valido accettato dal parser"
+assert _pdx("WWV de W1AW: ...") is None, "riga non spot accettata"
+assert _pdx("DX de W1XYZ: 2000000.0 K1ABC CW") is None, "frequenza assurda accettata"
+assert _stt(b"\xff\xfb\x01login: \xff\xfa\x01abc\xff\xf0\xff\xfd\x03") == b"login: ", \
+    "rimozione sequenze telnet IAC errata"
+assert _iss("W3LPL-#", "") and _iss("W1XYZ", "RBN spot") \
+    and _iss("W1XYZ", "skimmer") and _iss("W1XYZ", "CW 12 dB 20 WPM") \
+    and not _iss("W1XYZ", "CW 599"), "riconoscimento RBN/skimmer errato"
+
+# Validazione spot manuale: nominativo, proprio nominativo anche /P,
+# frequenza in banda, arrotondamento 0,1 kHz, commento ASCII senza CR/LF
+_ok, _msg, _data = _vspot("ik1xyz/p", "14074.04", "  ft8   -10 dB ",
+                          ("IZ0FIU",))
+assert _ok and _data[0] == "IK1XYZ/P" and _data[1] == 14074.0 \
+    and _data[2] == "ft8 -10 dB" \
+    and _data[3] == "DX 14074.0 IK1XYZ/P ft8 -10 dB", \
+    f"validazione spot valido errata: {_data}"
+assert not _vspot("", 14074.0, "", ())[0], "nominativo vuoto accettato"
+assert not _vspot("NO", 14074.0, "", ())[0], "nominativo corto accettato"
+assert not _vspot("IZ0FIU", 14074.0, "", ("IZ0FIU",))[0] and \
+    "tuo nominativo" in _vspot("IZ0FIU", 14074.0, "", ("IZ0FIU",))[1], \
+    "spot sul proprio nominativo non bloccato"
+assert not _vspot("IZ0FIU/P", 14074.0, "", ("IZ0FIU",))[0], \
+    "spot sul proprio nominativo /P non bloccato"
+assert not _vspot("IK1XYZ", 27185.0, "", ())[0], "frequenza fuori banda accettata"
+assert not _vspot("IK1XYZ", 14074.0, "ciao\r\nQUIT", ())[0], \
+    "commento con CR/LF accettato"
+assert not _vspot("IK1XYZ", 14074.0, "perché", ())[0], \
+    "commento non ASCII accettato"
+assert not _vspot("IK1XYZ", 14074.0, "x" * 101, ())[0], \
+    "commento oltre 100 caratteri accettato"
+_okc, _msc, _datac = _vspot("IK1XYZ", 14074.0, "x" * 100, ())
+assert _okc and len(_datac[3]) == len("DX 14074.0 IK1XYZ ") + 100, \
+    "commento di 100 caratteri rifiutato"
+
+# Limiti di invio: 10 s tra invii, niente doppioni entro 10 min, 30/ora
+_clock = [1000.0]
+_rl = _SRL(clock=lambda: _clock[0], min_interval_s=10, dup_window_s=600,
+           max_per_hour=30)
+assert _rl.check("IK1XYZ", 14074.0)[0], "primo invio rifiutato"
+_rl.record("IK1XYZ", 14074.0)
+assert not _rl.check("IK2XYZ", 14074.0)[0] and \
+    "Attendi" in _rl.check("IK2XYZ", 14074.0)[1], "intervallo minimo non applicato"
+_clock[0] += 11
+assert not _rl.check("IK1XYZ", 14074.0)[0] and \
+    "duplicato" in _rl.check("IK1XYZ", 14074.0)[1].lower(), \
+    "doppione ravvicinato non bloccato"
+assert _rl.check("IK1XYZ", 14074.0, now=_clock[0] + 601)[0], \
+    "spot legittimo dopo la finestra doppioni rifiutato"
+_rl2 = _SRL(clock=lambda: _clock[0], min_interval_s=0, dup_window_s=1,
+            max_per_hour=3)
+for _i in range(3):
+    _t = 2000.0 + _i * 10
+    assert _rl2.check(f"IK{_i}XYZ", 14074.0, now=_t)[0], "invio entro tetto rifiutato"
+    _rl2.record(f"IK{_i}XYZ", 14074.0, now=_t)
+assert not _rl2.check("IK9XYZ", 14074.0, now=2050.0)[0] and \
+    "Limite" in _rl2.check("IK9XYZ", 14074.0, now=2050.0)[1], \
+    "tetto orario non applicato"
+
+# Normalizzazione host/porta del nodo
+assert _nhp("dxc.w3lpl.net", 23) == ("dxc.w3lpl.net", 23), "host semplice errato"
+assert _nhp("telnet://dxc.w3lpl.net:7373/", 23) == ("dxc.w3lpl.net", 7373), \
+    "URL telnet host:porta errato"
+for _bad_host, _bad_port in (("", 23), ("host con spazi", 23), ("host", 0),
+                             ("host", 70000)):
+    try:
+        _nhp(_bad_host, _bad_port)
+        raise AssertionError(f"host/porta non validi accettati: {_bad_host}:{_bad_port}")
+    except ValueError:
+        pass
+
+
+class _FakeCluster:
+    """Nodo DX Cluster finto su 127.0.0.1 (nessun nodo pubblico contattato)."""
+
+    def __init__(self, password=None, mode="accept"):
+        self.password = password
+        self.mode = mode  # accept / reject / drop / silent / echo
+        self.sock = _socket.socket()
+        self.sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        self.calls, self.pws, self.commands, self.conns = [], [], [], []
+        self.lock = _threading.Lock()
+        self.alive = True
+        _threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while self.alive:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            _threading.Thread(target=self._handle, args=(conn,),
+                              daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(6)
+            fh = conn.makefile("rwb")
+            with self.lock:
+                self.conns.append(conn)
+            conn.sendall(b"login: ")
+            line = fh.readline()
+            if not line:
+                return
+            call = line.decode(errors="replace").strip()
+            with self.lock:
+                self.calls.append(call)
+            if self.password is not None:
+                conn.sendall(b"password: ")
+                line = fh.readline()
+                if not line:
+                    return
+                pw = line.decode(errors="replace").strip()
+                with self.lock:
+                    self.pws.append(pw)
+                if pw != self.password:
+                    conn.sendall(b"Login failed: bad password\r\n")
+                    conn.close()
+                    return
+            conn.sendall(b"Welcome to fake cluster\r\n")
+            prompt = f"{call} de DB0FAKE>\r\n".encode()
+            conn.sendall(prompt)
+            while self.alive:
+                line = fh.readline()
+                if not line:
+                    return
+                text = line.decode(errors="replace").strip()
+                if text.startswith("DX "):
+                    with self.lock:
+                        self.commands.append(text)
+                    if self.mode == "accept":
+                        conn.sendall(b"Spot accepted\r\n" + prompt)
+                    elif self.mode == "reject":
+                        conn.sendall(b"Sorry, you have already spotted that station\r\n" + prompt)
+                    elif self.mode == "echo":
+                        parts = text.split()
+                        rest = " ".join(parts[1:])
+                        conn.sendall(f"DX de {self.calls[-1]}: {rest}\r\n".encode())
+                        conn.sendall(prompt)
+                    elif self.mode == "drop":
+                        try:
+                            conn.shutdown(_socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                        conn.close()
+                        return
+                    elif self.mode == "silent":
+                        pass
+        except Exception:
+            pass
+
+    def push(self, line):
+        data = (line + "\r\n").encode()
+        with self.lock:
+            for conn in list(self.conns):
+                try:
+                    conn.sendall(data)
+                except OSError:
+                    pass
+
+    def drop_connections(self):
+        with self.lock:
+            for conn in list(self.conns):
+                try:
+                    conn.shutdown(_socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def close(self):
+        self.alive = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.drop_connections()
+
+
+def _la_wait(cond, timeout=5.0):
+    _end = _time.time() + timeout
+    while _time.time() < _end:
+        app.processEvents()
+        if cond():
+            return True
+        _time.sleep(0.01)
+    app.processEvents()
+    return bool(cond())
+
+
+_la_qs = _QS()
+_la_keys = ("source/data_source", "user/callsign", "user/pskr_receiver",
+            "cluster/host", "cluster/port", "cluster/callsign",
+            "cluster/password", "cluster/send_enabled", "cluster/hide_skimmer")
+_la_prev_qs = {k: _la_qs.value(k) for k in _la_keys}
+_la_prev = {
+    "all_spots": list(w.all_spots), "src": w.data_source,
+    "mode": w.current_mode, "cont": w.current_continent,
+    "bands": {n: cb.isChecked() for n, cb in w.band_checkboxes.items()},
+    "search": w.search_edit.text(), "work_idx": w.work_combo.currentIndex(),
+    "hidden": set(w.hidden_calls), "new_spots": w.new_spots_cb.isChecked(),
+    "refresh": w.refresh, "switches": list(w._source_switches),
+    "src_idx": w.source_combo.currentIndex(),
+}
+_la_servers = []
+_la_clients = []
+try:
+    w._search_timer.stop()
+    for _cb in w.band_checkboxes.values():
+        _cb.blockSignals(True)
+        _cb.setChecked(True)
+        _cb.blockSignals(False)
+    w.current_mode = None
+    w.current_continent = None
+    w.hidden_calls = set()
+    w.search_edit.blockSignals(True)
+    w.search_edit.setText("")
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True)
+    w.work_combo.setCurrentIndex(0)
+    w.work_combo.blockSignals(False)
+    w.new_spots_cb.blockSignals(True)
+    w.new_spots_cb.setChecked(False)
+    w.new_spots_cb.blockSignals(False)
+
+    # UI: pagina Cluster, menu Cluster, pulsante/dialogo Invia spot, WWFF
+    assert "cluster" in w.settings_pages, "pagina Cluster mancante"
+    assert w.cluster_host_edit is not None and w.cluster_port_spin.minimum() == 1 \
+        and w.cluster_port_spin.maximum() == 65535, "campi nodo cluster errati"
+    assert not w.cluster_send_cb.isChecked(), "invio spot deve partire spento"
+    assert w.cluster_password_edit.echoMode().name == "Password", \
+        "password cluster non mascherata"
+    assert w.report_action is not None and w.btn_report is not None, \
+        "comando Invia spot mancante"
+    assert any(a.text() == "&Cluster" for a in w.menuBar().actions()), \
+        "menu Cluster mancante"
+    assert w.wwff_provider.activity == "WWFF", "provider WWFF non configurato"
+    assert isinstance(w.cluster, _CC), "client cluster non inizializzato"
+
+    # Prove dirette del client contro il nodo finto: login, ricezione, dedupe
+    _srv1 = _FakeCluster()
+    _la_servers.append(_srv1)
+    _cl1 = _CC()
+    _la_clients.append(_cl1)
+    _cl1.configure("127.0.0.1", _srv1.port, "IK1FIU", "")
+    _cl1.prompt_delay_ms = 300
+    _st1, _sp1, _res1 = [], [], []
+    _cl1.status_changed.connect(lambda s, m: _st1.append((s, m)))
+    _cl1.spot_received.connect(_sp1.append)
+    _cl1.send_finished.connect(_res1.append)
+    assert _cl1.start(auto_reconnect=False), "avvio client cluster fallito"
+    assert _la_wait(lambda: _cl1.state == "ready"), f"login cluster fallito: {_st1}"
+    assert _srv1.calls == ["IK1FIU"], "nominativo di login errato"
+    assert _srv1.pws == [], "password inviata a un nodo che non la chiede"
+    _srv1.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")
+    _srv1.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")  # doppione
+    _srv1.push("DX de G3ABC: 7010.0 G4XYZ CW 599")
+    assert _la_wait(lambda: len(_sp1) >= 2), "spot dal cluster non ricevuti"
+    app.processEvents()
+    _time.sleep(0.1)
+    app.processEvents()
+    assert len(_sp1) == 2, f"dedupe spot cluster errato: {len(_sp1)}"
+    assert _sp1[0].source == "dxcluster" and _sp1[0].mode == "FT8" \
+        and _sp1[0].country and _sp1[0].lat is not None, "spot cluster incompleto"
+    assert not _sp1[0].is_skimmer and not _sp1[1].is_skimmer, \
+        "spot normale marcato skimmer"
+    _srv1.push("DX de W3LPL-#: 14025.0 K1CW CW 12 dB 20 WPM")
+    assert _la_wait(lambda: len(_sp1) == 3), "spot skimmer non ricevuto"
+    assert _sp1[-1].is_skimmer, "spot RBN non riconosciuto come skimmer"
+    assert _cl1.request_spot("K1ABC", 14074.0, "FT8 -10 dB", ("IZ0FIU",)), \
+        "richiesta invio spot rifiutata"
+    assert _la_wait(lambda: _res1), "nessun esito invio spot"
+    assert _res1[0]["ok"] and _res1[0]["command"] == "DX 14074.0 K1ABC FT8 -10 dB", \
+        f"comando inviato errato: {_res1[0]}"
+    assert _srv1.commands == ["DX 14074.0 K1ABC FT8 -10 dB"], "comando duplicato/errato"
+    assert not _cl1.request_spot("K2ABC", 14074.0, "", ("IZ0FIU",)), \
+        "secondo invio immediato accettato"
+    assert "Attendi" in _res1[-1]["message"], "rate limit non segnalato al client"
+    _cl1.stop()
+    assert _cl1.state == "disconnected", "client cluster non chiuso"
+
+    # Esiti del nodo: rifiuto, connessione caduta, timeout, eco del comando
+    for _mode, _exp_ok, _exp_unc in (("reject", False, False),
+                                     ("drop", False, True),
+                                     ("silent", False, True),
+                                     ("echo", True, False)):
+        _srvm = _FakeCluster(mode=_mode)
+        _la_servers.append(_srvm)
+        _clm = _CC()
+        _la_clients.append(_clm)
+        _clm.configure("127.0.0.1", _srvm.port, "IK1FIU", "")
+        _clm.response_timeout_ms = 250
+        _clm.prompt_delay_ms = 300
+        _rm = []
+        _clm.send_finished.connect(_rm.append)
+        assert _clm.request_spot("K1ABC", 14074.0, "FT8 -10 dB", ()), \
+            f"invio on-demand ({_mode}) non partito"
+        assert _la_wait(lambda: _rm, 5), f"nessun esito ({_mode})"
+        _r = _rm[0]
+        assert _r["ok"] is _exp_ok and _r["uncertain"] is _exp_unc, \
+            f"esito {_mode} errato: {_r}"
+        if _mode == "reject":
+            assert "rifiutato" in _r["message"].lower(), f"rifiuto non chiaro: {_r}"
+        if _exp_unc:
+            _lowm = _r["message"].lower()
+            assert "incerto" in _lowm and (
+                "non viene reinviato" in _lowm or "non reinviare" in _lowm
+                or "nessun retry" in _lowm), \
+                f"esito incerto non spiegato: {_r}"
+        _time.sleep(0.2)
+        app.processEvents()
+        assert len(_srvm.commands) == 1, \
+            f"retry automatico dopo {_mode}: {_srvm.commands}"
+        if _mode == "echo":
+            assert _clm.spots_received == 0, \
+                "l'eco del proprio comando è stato mostrato come spot"
+        _clm.stop()
+        _srvm.close()
+
+    # Password del nodo: richiesta ma mancante, errata, corretta
+    _srvp = _FakeCluster(password="segreta")
+    _la_servers.append(_srvp)
+    _clp = _CC()
+    _la_clients.append(_clp)
+    _clp.configure("127.0.0.1", _srvp.port, "IK1FIU", "")
+    _stp = []
+    _clp.status_changed.connect(lambda s, m: _stp.append((s, m)))
+    assert _clp.start(auto_reconnect=False)
+    assert _la_wait(lambda: any(s == "error" for s, _ in _stp)), \
+        f"password mancante non segnalata: {_stp}"
+    assert any("password" in m.lower() for s, m in _stp if s == "error"), \
+        "avviso password mancante assente"
+    assert not _clp.auto_reconnect, "retry automatico su password mancante"
+    _clp.stop()
+    _srvp.close()
+    _srvw = _FakeCluster(password="segreta")
+    _la_servers.append(_srvw)
+    _clw = _CC()
+    _la_clients.append(_clw)
+    _clw.configure("127.0.0.1", _srvw.port, "IK1FIU", "sbagliata")
+    _stw = []
+    _clw.status_changed.connect(lambda s, m: _stw.append((s, m)))
+    assert _clw.start(auto_reconnect=False)
+    assert _la_wait(lambda: any(s == "error" for s, _ in _stw)), \
+        f"password errata non segnalata: {_stw}"
+    _clw.stop()
+    _srvw.close()
+    _srvpw = _FakeCluster(password="segreta")
+    _la_servers.append(_srvpw)
+    _clpw = _CC()
+    _la_clients.append(_clpw)
+    _clpw.configure("127.0.0.1", _srvpw.port, "IK1FIU", "segreta")
+    _clpw.prompt_delay_ms = 300
+    assert _clpw.start(auto_reconnect=False)
+    assert _la_wait(lambda: _clpw.state == "ready"), "login con password fallito"
+    assert _srvpw.calls == ["IK1FIU"] and _srvpw.pws == ["segreta"], \
+        "login con password errato"
+    _clpw.stop()
+    _srvpw.close()
+
+    # Riconnessione automatica con backoff dopo la caduta della connessione
+    _srvr = _FakeCluster()
+    _la_servers.append(_srvr)
+    _clr = _CC()
+    _la_clients.append(_clr)
+    _clr.configure("127.0.0.1", _srvr.port, "IK1FIU", "")
+    _clr.reconnect_base_s = 0.1
+    _clr.reconnect_max_s = 0.2
+    _clr.prompt_delay_ms = 300
+    _str_ = []
+    _clr.status_changed.connect(lambda s, m: _str_.append((s, m)))
+    assert _clr.start(auto_reconnect=True)
+    assert _la_wait(lambda: _clr.state == "ready"), f"login riconnessione: {_str_}"
+    _srvr.drop_connections()
+    assert _la_wait(lambda: _clr.state != "ready", 3), "caduta non rilevata"
+    assert _la_wait(lambda: _clr.state == "ready" and len(_srvr.calls) >= 2, 5), \
+        f"riconnessione automatica fallita: {_str_}"
+    assert len(_srvr.calls) == 2, "tentativi di riconnessione errati"
+    _clr.stop()
+    _srvr.close()
+
+    # Finestra principale: dialog precompilato da decodifica WSJT-X (dial, non
+    # dial+df), invio spento di default, conferma, blocco proprio nominativo
+    _la_qs.setValue("user/callsign", "IZ0FIU")
+    _la_qs.setValue("user/pskr_receiver", "")
+    _srv2 = _FakeCluster()
+    _la_servers.append(_srv2)
+    _la_qs.setValue("cluster/host", "127.0.0.1")
+    _la_qs.setValue("cluster/port", _srv2.port)
+    _la_qs.setValue("cluster/callsign", "IZ0FIU")
+    _la_qs.setValue("cluster/password", "")
+    _la_qs.setValue("cluster/send_enabled", False)
+    _la_qs.setValue("cluster/hide_skimmer", False)
+    w._configure_cluster_client()
+    w.cluster.rate_limiter.reset()
+    w.data_source = "wsjtx"  # sorgente diversa da dxcluster
+    w.last_send_result = None
+    _la_ws = _RealSpot(
+        spotter="WSJT-X", dx_call="K1ABC", freq_khz=14075.25, mode="FT8",
+        comment="CQ K1ABC FN42", timestamp=_dt.now(_tz.utc), source="wsjtx",
+        wsjtx_id="WSJT-X", wsjtx_time_ms=1000, wsjtx_snr=-12, wsjtx_dt=0.2,
+        wsjtx_df=1250, wsjtx_message="CQ K1ABC FN42")
+    w._open_report_dialog(_la_ws)
+    _dlg = w.report_dialog
+    assert _dlg is not None, "dialogo Invia spot non creato"
+    assert _dlg.call_edit.text() == "K1ABC", "nominativo non precompilato"
+    assert abs(_dlg.freq_spin.value() - 14074.0) < 1e-6, \
+        f"frequenza dial WSJT-X errata: {_dlg.freq_spin.value()}"
+    assert _dlg.comment_edit.text() == "FT8 -12 dB", \
+        f"commento WSJT-X errato: {_dlg.comment_edit.text()}"
+    assert _dlg.preview_label.text() == "DX 14074.0 K1ABC FT8 -12 dB", \
+        f"anteprima comando errata: {_dlg.preview_label.text()}"
+    assert not _dlg.send_btn.isEnabled() and "disattivato" in _dlg.info_label.text(), \
+        "invio spot deve richiedere l'attivazione esplicita"
+    _dlg.hide()
+
+    _la_qs.setValue("cluster/send_enabled", True)
+    _dlg.set_prefill("K1ABC", 14074.0, "FT8 -12 dB")
+    assert _dlg.send_btn.isEnabled(), \
+        f"pulsante invio disabilitato: {_dlg.validation_label.text()}"
+    _dlg.set_prefill("IZ0FIU/P", 14074.0, "test")
+    assert not _dlg.send_btn.isEnabled() and \
+        "tuo nominativo" in _dlg.validation_label.text(), \
+        "proprio nominativo non bloccato nel dialogo"
+    _dlg.set_prefill("K1ABC", 27185.0, "test")
+    assert not _dlg.send_btn.isEnabled() and \
+        "bande" in _dlg.validation_label.text(), \
+        "frequenza fuori banda non bloccata nel dialogo"
+    _dlg.set_prefill("K1ABC", 14074.0, "FT8 -12 dB")
+    _dlg.confirm_fn = lambda cmd, cfg: False
+    _dlg._confirm_and_send()
+    assert "annullato" in _dlg.result_label.text() and _srv2.commands == [], \
+        "annullamento conferma non rispettato"
+
+    _dlg.confirm_fn = lambda cmd, cfg: True
+    _dlg._confirm_and_send()
+    assert _la_wait(lambda: w.last_send_result is not None), \
+        "nessun esito dell'invio spot dalla finestra"
+    assert w.last_send_result["ok"], w.last_send_result
+    assert _srv2.commands == ["DX 14074.0 K1ABC FT8 -12 dB"], \
+        f"comando dal dialogo errato: {_srv2.commands}"
+    assert _srv2.calls == ["IZ0FIU"], "login per invio on-demand errato"
+    assert "✓" in _dlg.result_label.text(), "esito positivo non mostrato"
+    assert w.cluster.state == "disconnected", \
+        "sessione aperta al bisogno non richiusa dopo l'invio"
+    _time.sleep(0.2)
+    app.processEvents()
+    assert len(_srv2.commands) == 1, "spot reinviato dopo l'esito"
+
+    # Secondo invio immediato: bloccato dal rate limiter, nessun comando al nodo
+    w.last_send_result = None
+    _dlg.set_prefill("K2ABC", 14074.0, "")
+    _dlg._confirm_and_send()
+    assert _la_wait(lambda: w.last_send_result is not None), \
+        "nessun esito del secondo invio"
+    assert not w.last_send_result["ok"] and \
+        "Attendi" in w.last_send_result["message"], w.last_send_result
+    assert len(_srv2.commands) == 1, "spot oltre il rate limit inviato al nodo"
+    _dlg.hide()
+
+    # Pulsante Prova connessione: password mancante/errata e corretta,
+    # nessuno spot inviato durante la prova
+    _srv3 = _FakeCluster(password="segreta")
+    _la_servers.append(_srv3)
+    w.cluster_host_edit.setText("127.0.0.1")
+    w.cluster_port_spin.setValue(_srv3.port)
+    w.cluster_call_edit.setText("IZ0FIU")
+    w.cluster_password_edit.setText("")
+    w._test_cluster()
+    assert _la_wait(lambda: w.cluster_status_label.text().startswith("✗"), 5), \
+        f"prova cluster senza password: {w.cluster_status_label.text()}"
+    assert "password" in w.cluster_status_label.text().lower(), \
+        "prova cluster: avviso password mancante assente"
+    w.cluster_password_edit.setText("segreta")
+    w._test_cluster()
+    assert _la_wait(lambda: w.cluster_status_label.text().startswith("✓"), 5), \
+        f"prova cluster con password: {w.cluster_status_label.text()}"
+    assert _srv3.pws == ["segreta"] and _srv3.commands == [], \
+        "la prova connessione non deve inviare spot"
+    _srv3.close()
+
+    # Sorgente DX Cluster (telnet): connessione, spot, dedupe, filtro skimmer,
+    # filtro continente ignorato, chiusura sessione cambiando sorgente
+    _srv4 = _FakeCluster()
+    _la_servers.append(_srv4)
+    w._stop_cluster_session()
+    w.cluster.stop()
+    _la_qs.setValue("cluster/host", "127.0.0.1")
+    _la_qs.setValue("cluster/port", _srv4.port)
+    _la_qs.setValue("cluster/callsign", "IZ0FIU")
+    _la_qs.setValue("cluster/password", "")
+    _la_qs.setValue("cluster/send_enabled", True)
+    _la_qs.setValue("cluster/hide_skimmer", False)
+    w.cluster.configure("127.0.0.1", _srv4.port, "IZ0FIU", "")
+    w.cluster.prompt_delay_ms = 300
+    w.cluster.rate_limiter.reset()
+    w.all_spots = []
+    w.data_source = "cluster"
+    w._activate_source("dxcluster")
+    assert _la_wait(lambda: w.cluster.state == "ready"), \
+        f"sorgente DX Cluster non connessa: {w.cluster.state} {w.cluster.status_message}"
+    assert "connesso" in w.source_status_label.text().lower(), \
+        f"stato sorgente DX Cluster errato: {w.source_status_label.text()}"
+    _srv4.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")
+    _srv4.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")
+    _srv4.push("DX de W3LPL-#: 14025.0 K1CW CW 12 dB 20 WPM")
+    assert _la_wait(lambda: len(w.all_spots) >= 2), \
+        f"spot DX Cluster non aggiunti: {len(w.all_spots)}"
+    _time.sleep(0.15)
+    app.processEvents()
+    w._flush_filter_refresh()
+    assert len(w.all_spots) == 2, f"dedupe in finestra errata: {len(w.all_spots)}"
+    assert any(s.is_skimmer for s in w.all_spots), "skimmer non marcato in finestra"
+    assert "spot ricevuti" in w.source_status_label.text(), \
+        w.source_status_label.text()
+    _la_qs.setValue("cluster/hide_skimmer", True)
+    w._apply_filter()
+    assert [s.dx_call for s in w._current_filtered_view()] == ["K1ABC"], \
+        "filtro nascondi RBN/skimmer non applicato"
+    _la_qs.setValue("cluster/hide_skimmer", False)
+    w._apply_filter()
+    assert len(w._current_filtered_view()) == 2, "filtro skimmer non disattivabile"
+    w.current_continent = "EU"
+    assert len(w._current_filtered_view()) == 2, \
+        "filtro continente non deve nascondere gli spot DX Cluster"
+    w.current_continent = None
+    w.refresh = lambda: None  # uscendo verso Cluster niente fetch di rete
+    w._activate_source("cluster")
+    assert w.cluster.state == "disconnected", \
+        "lasciando la sorgente DX Cluster la sessione non si chiude"
+    w.refresh = _la_prev["refresh"]
+    w._update_status()
+    assert "spotter" not in w.statusBar().currentMessage() or \
+        w.data_source == "cluster", "stato filtro continente non coerente"
+    _srv4.close()
+
+    # Filtro continente non applicato nemmeno a WWFF (e stato "attivazioni WWFF")
+    _xw = _Xota("WWFF")
+    _xws = _xw._to_spot({
+        "dx_call": "IK1WWF", "de_call": "IZ0AAA", "freq": 14244000.0,
+        "mode": "SSB", "comment": "WWFF activation",
+        "time_iso": "2026-12-13T16:48:27+00:00", "time": 1797180507.0,
+        "dx_latitude": 42.5, "dx_longitude": 12.5,
+        "dx_country": "Italy", "de_continent": "EU",
+        "activity_refs": [{"id": "IFF-1234", "name": "Parco Test"}],
+    })
+    assert _xws is not None and _xws.source == "wwff" \
+        and "IFF-1234" in _xws.comment, "parser WWFF errato"
+    _xws.timestamp = _dt.now(_tz.utc)
+    w.data_source = "wwff"
+    w.current_mode = None
+    w.current_continent = "EU"
+    w.all_spots = [_xws]
+    assert _xws in w._current_filtered_view(), \
+        "spot WWFF nascosto dal filtro continente"
+    w._update_status()
+    assert "attivazioni WWFF" in w.statusBar().currentMessage(), \
+        f"stato WWFF errato: {w.statusBar().currentMessage()}"
+finally:
+    for _srvx in _la_servers:
+        try:
+            _srvx.close()
+        except Exception:
+            pass
+    for _clx in _la_clients:
+        try:
+            _clx.stop()
+        except Exception:
+            pass
+    try:
+        w._stop_cluster_test_client()
+    except Exception:
+        pass
+    if getattr(w, "report_dialog", None) is not None:
+        w.report_dialog.hide()
+    try:
+        w.cluster.stop()
+    except Exception:
+        pass
+    w._search_timer.stop()
+    w.search_edit.blockSignals(True)
+    w.search_edit.setText(_la_prev["search"])
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True)
+    w.work_combo.setCurrentIndex(_la_prev["work_idx"])
+    w.work_combo.blockSignals(False)
+    w.new_spots_cb.blockSignals(True)
+    w.new_spots_cb.setChecked(_la_prev["new_spots"])
+    w.new_spots_cb.blockSignals(False)
+    w.hidden_calls = set(_la_prev["hidden"])
+    w._persist_hidden_calls()
+    w.all_spots = _la_prev["all_spots"]
+    w.data_source = _la_prev["src"]
+    w.current_mode = _la_prev["mode"]
+    w.current_continent = _la_prev["cont"]
+    w.refresh = _la_prev["refresh"]
+    w._source_switches = list(_la_prev["switches"])
+    w.source_combo.blockSignals(True)
+    w.source_combo.setCurrentIndex(_la_prev["src_idx"])
+    w.source_combo.blockSignals(False)
+    for _n, _v in _la_prev["bands"].items():
+        w.band_checkboxes[_n].blockSignals(True)
+        w.band_checkboxes[_n].setChecked(_v)
+        w.band_checkboxes[_n].blockSignals(False)
+    for _k, _v in _la_prev_qs.items():
+        if _v is None:
+            _la_qs.remove(_k)
+        else:
+            _la_qs.setValue(_k, _v)
+    w._configure_cluster_client()
     w._apply_filter()
 
 print(f"   versione {__version__} — interfaccia OK")

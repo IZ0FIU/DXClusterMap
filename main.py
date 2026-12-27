@@ -41,6 +41,17 @@ from psk_provider import PSKReporterProvider
 from push_notify import PushNotifier, alert_text, calling_text
 from rig_control import RigClient, RigError, hamlib_mode
 from update_check import UpdateChecker
+from cluster_client import (
+    ClusterClient, DEFAULT_HOST as CLUSTER_DEFAULT_HOST,
+    DEFAULT_PORT as CLUSTER_DEFAULT_PORT,
+    SETTINGS_CALLSIGN as CLUSTER_SET_CALLSIGN,
+    SETTINGS_HIDE_SKIMMER as CLUSTER_SET_HIDE_SKIMMER,
+    SETTINGS_HOST as CLUSTER_SET_HOST, SETTINGS_PASSWORD as CLUSTER_SET_PASSWORD,
+    SETTINGS_PORT as CLUSTER_SET_PORT,
+    SETTINGS_SEND_ENABLED as CLUSTER_SET_SEND_ENABLED,
+    get_cluster_config, is_skimmer_spot, normalize_host_port,
+)
+from spot_report_dialog import ReportSpotDialog
 
 
 class _RigResult(QObject):
@@ -120,6 +131,7 @@ class MainWindow(QMainWindow):
         self.provider = SpotholeProvider()
         self.sota_provider = XotaProvider("SOTA")
         self.pota_provider = XotaProvider("POTA")
+        self.wwff_provider = XotaProvider("WWFF")
         self.sat_provider = SatelliteProvider()
         self.all_spots = []
         self.current_mode = None
@@ -166,12 +178,25 @@ class MainWindow(QMainWindow):
         self.wsjtx_listener = None
         self.wsjtx_last_status = {}
         self.pskr_provider = PSKReporterProvider(
-            QSettings().value("user/pskr_receiver", "IZ0FIU", type=str))
+            QSettings().value("user/pskr_receiver", "", type=str))
         self.pskr_timer = QTimer(self)
         self.pskr_timer.setInterval(10 * 60 * 1000)  # ~1 query ogni 10 min (limite PSKR)
         self.pskr_timer.timeout.connect(self._on_pskr_timer)
         self._pskr_backoff_min = 0  # minuti extra prima del prossimo polling
-        
+
+        # DX Cluster telnet diretto: una sola sessione, riusata dalla
+        # sorgente "dxcluster" oppure aperta al bisogno per l'invio spot.
+        self.cluster = ClusterClient(self)
+        self.cluster.spot_received.connect(self._on_cluster_spot)
+        self.cluster.status_changed.connect(self._on_cluster_status)
+        self.cluster.send_finished.connect(self._on_cluster_send_finished)
+        self._cluster_test_client = None
+        self._cluster_state = "disconnected"
+        self._cluster_status_message = "Disconnesso dal cluster"
+        self.report_dialog = None
+        self.last_send_result = None
+        self._configure_cluster_client()
+
         # Stato satelliti
         self.all_tles = []
         self.sat_checkboxes = {}
@@ -364,16 +389,20 @@ class MainWindow(QMainWindow):
         # Sorgente dati (41): Cluster, WSJT-X o PSK Reporter
         self.source_combo = QComboBox()
         self.source_combo.addItem("Cluster (Spothole)", userData="cluster")
+        self.source_combo.addItem("DX Cluster (telnet)", userData="dxcluster")
         self.source_combo.addItem("WSJT-X (UDP locale)", userData="wsjtx")
         self.source_combo.addItem("PSK Reporter (ricezioni)", userData="pskr")
         self.source_combo.addItem("SOTA (attivazioni)", userData="sota")
         self.source_combo.addItem("POTA (attivazioni)", userData="pota")
+        self.source_combo.addItem("WWFF (attivazioni)", userData="wwff")
         self.source_combo.setMinimumWidth(170)
         self.source_combo.setToolTip(
-            "Cluster: dati Spothole — WSJT-X: decodifiche via UDP locale — "
-            "PSK Reporter: le tue ricezioni caricate da WSJT-X (richiede la spunta "
-            "\"Abilita rilevamento PSK Reporter\" in WSJT-X) — "
-            "SOTA/POTA: attivazioni via Spothole (doppio clic per sintonizzare)"
+            "Cluster: dati Spothole — DX Cluster: telnet diretto al nodo "
+            "(configurabile in Impostazioni → Cluster) — WSJT-X: decodifiche "
+            "via UDP locale — PSK Reporter: le tue ricezioni caricate da "
+            "WSJT-X (richiede la spunta \"Abilita rilevamento PSK Reporter\" "
+            "in WSJT-X) — SOTA/POTA/WWFF: attivazioni via Spothole "
+            "(doppio clic per sintonizzare)"
         )
         h.addWidget(self._labeled_field("Modalità operativa", self.source_combo))
 
@@ -498,7 +527,7 @@ class MainWindow(QMainWindow):
 
         self.callsign_edit = QLineEdit()
         self.callsign_edit.setMaxLength(16)
-        self.callsign_edit.setPlaceholderText("es. IZ0FIU")
+        self.callsign_edit.setPlaceholderText("es. IK1XYZ")
         self.callsign_edit.setToolTip(
             "Il tuo nominativo: serve a riconoscere le stazioni che ti chiamano "
             "e a personalizzare gli avvisi vocali")
@@ -755,12 +784,96 @@ class MainWindow(QMainWindow):
             "Il doppio clic invia la frequenza; la radio non viene "
             "sintonizzata mentre trasmette."))
 
+        # --- Cluster (telnet diretto + invio spot manuale) ---
+        form = self._settings_page("cluster", "Cluster (telnet)")
+        _cs = QSettings()
+        cl_row = QWidget()
+        cl_layout = QHBoxLayout(cl_row)
+        cl_layout.setContentsMargins(0, 0, 0, 0)
+        cl_layout.addWidget(QLabel("Nodo:"))
+        self.cluster_host_edit = QLineEdit(
+            _cs.value(CLUSTER_SET_HOST, CLUSTER_DEFAULT_HOST, type=str)
+            or CLUSTER_DEFAULT_HOST)
+        self.cluster_host_edit.setPlaceholderText("es. dxc.w3lpl.net")
+        self.cluster_host_edit.setToolTip(
+            "Indirizzo del nodo DX Cluster (telnet). Accetta anche host:porta;\n"
+            "nessun comando viene inviato se non il login e, su tua conferma,\n"
+            "il comando DX per lo spot manuale.")
+        cl_layout.addWidget(self.cluster_host_edit, 1)
+        cl_layout.addWidget(QLabel("Porta:"))
+        self.cluster_port_spin = QSpinBox()
+        self.cluster_port_spin.setRange(1, 65535)
+        self.cluster_port_spin.setValue(
+            _cs.value(CLUSTER_SET_PORT, CLUSTER_DEFAULT_PORT, type=int))
+        self.cluster_port_spin.setMaximumWidth(90)
+        cl_layout.addWidget(self.cluster_port_spin)
+        self.cluster_test_btn = QPushButton("Prova")
+        self.cluster_test_btn.setToolTip(
+            "Prova solo connessione e login (nessuno spot viene inviato)")
+        self.cluster_test_btn.clicked.connect(self._test_cluster)
+        cl_layout.addWidget(self.cluster_test_btn)
+        form.addRow("Connessione:", cl_row)
+
+        self.cluster_call_edit = QLineEdit(
+            _cs.value(CLUSTER_SET_CALLSIGN, "", type=str))
+        self.cluster_call_edit.setMaxLength(16)
+        self.cluster_call_edit.setPlaceholderText(
+            self._my_callsign() or "es. IK1XYZ")
+        self.cluster_call_edit.setToolTip(
+            "Nominativo usato per il login al nodo e come spotter.\n"
+            "Se vuoto viene usato il nominativo della Stazione.")
+        form.addRow("Nominativo cluster:", self.cluster_call_edit)
+
+        self.cluster_password_edit = QLineEdit(
+            _cs.value(CLUSTER_SET_PASSWORD, "", type=str))
+        self.cluster_password_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.cluster_password_edit.setPlaceholderText(
+            "lascia vuota se il nodo non la richiede")
+        self.cluster_password_edit.setToolTip(
+            "Password facoltativa richiesta da alcuni nodi (es. per il login\n"
+            "registrato o per inviare spot). Lasciala vuota se il nodo non\n"
+            "la chiede. È salvata in chiaro nelle impostazioni locali.")
+        form.addRow("Password (facoltativa):", self.cluster_password_edit)
+
+        self.cluster_send_cb = QCheckBox(
+            "Abilita invio spot manuale al cluster")
+        self.cluster_send_cb.setToolTip(
+            "Spento di default. Anche se attivo, lo spot parte solo dal\n"
+            "dialogo Invia spot… dopo la tua conferma esplicita: nessun\n"
+            "auto-spot dalle decodifiche WSJT-X.")
+        form.addRow(self.cluster_send_cb)
+
+        self.cluster_hide_skimmer_cb = QCheckBox(
+            "Nascondi gli spot automatici RBN/skimmer")
+        self.cluster_hide_skimmer_cb.setToolTip(
+            "Gli spot dei nodi automatici (spotter con -#, es. W3LPL-#)\n"
+            "restano nascosti da elenco e mappa solo nella sorgente DX Cluster.")
+        form.addRow(self.cluster_hide_skimmer_cb)
+
+        self.cluster_status_label = QLabel(
+            "La password è salvata in chiaro nelle impostazioni locali; "
+            "lasciala vuota se il nodo non la richiede.")
+        self.cluster_status_label.setStyleSheet(
+            "color: #8d9099; font-size: 11px;")
+        self.cluster_status_label.setWordWrap(True)
+        form.addRow(self.cluster_status_label)
+        form.addRow(self._settings_hint(
+            "Sorgente \"DX Cluster (telnet)\": ricezione in diretta dal nodo "
+            "(una sola connessione, riconnessione automatica). Invio spot: "
+            "solo manuale dal menu Cluster → Invia spot… o dal clic destro su "
+            "uno spot, con anteprima del comando e conferma; bloccato sul "
+            "proprio nominativo, con limiti di frequenza (uno ogni 10 s, "
+            "niente doppioni ravvicinati, massimo 30 l'ora) e nessun "
+            "reinvio automatico se l'esito è incerto. Il nodo predefinito è "
+            "pubblico e non gestito da noi: verifica le sue regole."))
+
         # --- Sorgenti ---
         form = self._settings_page("sorgenti", "Sorgenti")
         self.pskr_edit = QLineEdit()
         self.pskr_edit.setMaxLength(16)
+        self.pskr_edit.setPlaceholderText("es. IK1XYZ")
         self.pskr_edit.setText(QSettings().value(
-            "user/pskr_receiver", "IZ0FIU", type=str))
+            "user/pskr_receiver", "", type=str))
         self.pskr_edit.setToolTip(
             "Nominativo ricevitore per la sorgente \"PSK Reporter\":\n"
             "le ricezioni caricate da WSJT-X con questa spunta attiva")
@@ -967,6 +1080,20 @@ class MainWindow(QMainWindow):
             lambda: self._open_settings_page("radio"))
         m_radio.addAction(act_rig_settings)
 
+        # Cluster (telnet diretto + invio spot manuale)
+        m_cluster = mb.addMenu("&Cluster")
+        self.report_action = QAction("📡 Invia spot…", self)
+        self.report_action.setToolTip(
+            "Invia uno spot manuale al nodo DX Cluster configurato.\n"
+            "Mostra prima l'anteprima e chiede conferma; nessun auto-spot.")
+        self.report_action.triggered.connect(
+            lambda: self._open_report_dialog(self.current_spot_detail))
+        m_cluster.addAction(self.report_action)
+        act_cluster_settings = QAction("Impostazioni cluster…", self)
+        act_cluster_settings.triggered.connect(
+            lambda: self._open_settings_page("cluster"))
+        m_cluster.addAction(act_cluster_settings)
+
         # Satelliti
         m_sat = mb.addMenu("🛰 &Satelliti")
         act_sat_all = QAction("Seleziona tutti", self)
@@ -1002,6 +1129,7 @@ class MainWindow(QMainWindow):
             ("Avvisi…", "avvisi"),
             ("Filtri…", "filtri"),
             ("Radio…", "radio"),
+            ("Cluster…", "cluster"),
             ("Sorgenti…", "sorgenti"),
             ("Aggiornamenti…", "aggiornamenti"),
         ]
@@ -1061,10 +1189,9 @@ class MainWindow(QMainWindow):
             self, "Informazioni",
             f"<b>DX Cluster Map</b> v{__version__}<br>"
             "Spot radioamatoriali su mappa.<br>"
-            "Sorgenti: Spothole, WSJT-X (UDP), PSK Reporter.<br>"
-            "Satelliti: elementi orbitali CelesTrak (aggiornati ogni 6 h).<br>"
-            "<small>IZ0FIU — <a href='https://github.com/IZ0FIU/dxcluster-map'>"
-            "github.com/IZ0FIU/dxcluster-map</a></small>")
+            "Sorgenti: Spothole, DX Cluster (telnet), WSJT-X (UDP), "
+            "PSK Reporter, SOTA/POTA/WWFF.<br>"
+            "Satelliti: elementi orbitali CelesTrak (aggiornati ogni 6 h).")
 
     def _on_update_available(self, info):
         """Avvisa di una nuova release con il link alla pagina di download."""
@@ -1177,6 +1304,13 @@ class MainWindow(QMainWindow):
             "La trasmissione resta comandata da Enable Tx di WSJT-X.")
         self.btn_reply.clicked.connect(self._reply_current_spot)
         layout.addWidget(self.btn_reply)
+
+        self.btn_report = QPushButton("📡 Invia spot al cluster…")
+        self.btn_report.setToolTip(
+            "Apre il dialogo per inviare uno spot manuale al nodo DX Cluster\n"
+            "(precompilato con questo spot; richiede conferma esplicita).")
+        self.btn_report.clicked.connect(self._report_current_spot)
+        layout.addWidget(self.btn_report)
 
         layout.addStretch(1)
         return page
@@ -1652,6 +1786,7 @@ class MainWindow(QMainWindow):
         self.spot_list.spot_activated.connect(self._on_spot_activated)
         self.spot_list.spot_hide_requested.connect(self._on_spot_hide_requested)
         self.spot_list.spot_search_requested.connect(self._on_spot_search_requested)
+        self.spot_list.spot_report_requested.connect(self._on_spot_report_requested)
         self.search_edit.textChanged.connect(self._on_search_changed)
         self.search_edit.returnPressed.connect(self._apply_search_now)
         self.work_combo.currentIndexChanged.connect(self._on_work_filter_changed)
@@ -1803,6 +1938,50 @@ class MainWindow(QMainWindow):
     def _hide_current_call(self):
         if self.current_spot_detail is not None:
             self.hide_call(self.current_spot_detail.dx_call)
+
+    # ---------- Invio spot manuale al cluster ----------
+    def _on_spot_report_requested(self, spot):
+        self._open_report_dialog(spot)
+
+    def _report_current_spot(self):
+        if self.current_spot_detail is None:
+            self.statusBar().showMessage("Seleziona prima uno spot", 3000)
+            return
+        self._open_report_dialog(self.current_spot_detail)
+
+    def _open_report_dialog(self, spot=None):
+        """Apre il dialogo Invia spot… precompilato dallo spot scelto."""
+        if self.report_dialog is None:
+            self.report_dialog = ReportSpotDialog(
+                self._request_cluster_spot, self)
+        call, freq, comment = "", None, ""
+        if spot is not None:
+            call = getattr(spot, "dx_call", "") or ""
+            freq = getattr(spot, "freq_khz", None)
+            if getattr(spot, "can_reply", False):
+                # Decodifica WSJT-X: si propone il dial della radio, NON
+                # dial + offset audio (df).
+                try:
+                    df = float(getattr(spot, "wsjtx_df", 0) or 0)
+                except (TypeError, ValueError):
+                    df = 0.0
+                if freq is not None:
+                    freq = float(freq) - df / 1000.0
+                mode = (getattr(spot, "mode", "") or "").strip()
+                snr = getattr(spot, "wsjtx_snr", None)
+                if mode and snr is not None:
+                    try:
+                        comment = f"{mode} {int(snr):+d} dB"
+                    except (TypeError, ValueError):
+                        comment = mode
+                elif mode:
+                    comment = mode
+            elif getattr(spot, "source", "") == "qsy":
+                call, freq, comment = "", None, ""
+        self.report_dialog.set_prefill(call, freq, comment)
+        self.report_dialog.show()
+        self.report_dialog.raise_()
+        self.report_dialog.activateWindow()
 
     def _remove_selected_hidden_calls(self):
         changed = False
@@ -2048,6 +2227,9 @@ class MainWindow(QMainWindow):
         settings.setValue("ui/dock_state", self.saveState())
         if self.wsjtx_listener is not None:
             self.wsjtx_listener.stop()
+        if getattr(self, "cluster", None) is not None:
+            self.cluster.stop()
+        self._stop_cluster_test_client()
         super().closeEvent(event)
 
     def _on_screen_changed(self, screen):
@@ -2622,6 +2804,175 @@ class MainWindow(QMainWindow):
             self.rig_bridge.done.emit(
                 {"test": True, "ok": False, "message": str(exc)})
 
+    # ---------- DX Cluster telnet diretto + invio spot manuale ----------
+    def _configure_cluster_client(self):
+        """Allinea il client Cluster alle impostazioni salvate."""
+        cfg = get_cluster_config()
+        changed = self.cluster.configure(
+            cfg["host"], cfg["port"], cfg["callsign"], cfg["password"])
+        return cfg, changed
+
+    def _stop_cluster_session(self):
+        """Chiude la sessione telnet (senza toccare un invio in corso)."""
+        if self.cluster is None:
+            return
+        if self.cluster.has_pending_send():
+            return
+        self.cluster.stop()
+
+    def _restart_cluster_source(self):
+        """Riapplica le impostazioni Cluster alla sessione attiva."""
+        self._configure_cluster_client()
+        if self.data_source == "dxcluster":
+            self.cluster.start(auto_reconnect=True)
+            self._on_cluster_status(self.cluster.last_status,
+                                    self.cluster.status_message)
+
+    def _on_cluster_spot(self, spot):
+        """Nuovo spot ricevuto dal nodo telnet (solo nella sorgente diretta)."""
+        if getattr(self, "data_source", "") != "dxcluster":
+            return
+        if spot is None:
+            return
+        self._prune_spots()
+        if len(self.all_spots) >= self.MAX_SPOTS_IN_MEMORY:
+            self.all_spots.sort(key=lambda s: s.timestamp, reverse=True)
+            self.all_spots = self.all_spots[: self.MAX_SPOTS_IN_MEMORY - 1]
+        self.all_spots.append(spot)
+        self.last_refresh_ts = time.monotonic()
+        if self.cluster.state == "ready":
+            self._on_cluster_status("ready", self.cluster.status_message)
+        self._schedule_filter_refresh()
+
+    def _on_cluster_status(self, state, message):
+        self._cluster_state = state
+        self._cluster_status_message = message
+        if getattr(self, "data_source", "") != "dxcluster":
+            if state == "error" and message:
+                self.statusBar().showMessage(f"DX Cluster: {message}", 8000)
+            return
+        if state == "ready":
+            self.source_status_label.setStyleSheet(
+                "color: #2e9e8b; font-size: 11px;")
+            text = (f"DX Cluster: {message} — "
+                    f"{self.cluster.spots_received} spot ricevuti")
+        elif state == "error":
+            self.source_status_label.setStyleSheet(
+                "color: #dc3545; font-size: 11px; font-weight: bold;")
+            text = f"⚠ DX Cluster: {message}"
+        elif state == "disconnected":
+            self.source_status_label.setStyleSheet(
+                "color: #e3a008; font-size: 11px;")
+            text = f"DX Cluster: {message}"
+        else:
+            self.source_status_label.setStyleSheet(
+                "color: #888; font-size: 11px;")
+            text = f"DX Cluster: {message}"
+        self.source_status_label.setText(text)
+
+    def _on_cluster_send_finished(self, result):
+        """Esito (anche locale) di una richiesta di invio spot."""
+        self.last_send_result = result
+        if self.report_dialog is not None:
+            self.report_dialog.handle_result(result)
+        message = result.get("message", "")
+        if result.get("ok"):
+            self.statusBar().showMessage(
+                f"📡 Spot inviato al cluster: {result.get('command', '')}",
+                8000)
+        elif result.get("uncertain"):
+            self.statusBar().showMessage(
+                f"⚠ Esito incerto, spot non reinviato: {message}", 10000)
+        else:
+            self.statusBar().showMessage(
+                f"✗ Spot non inviato: {message}", 10000)
+        # Se la sorgente diretta non è attiva, la sessione aperta al bisogno
+        # per l'invio viene richiusa subito dopo l'esito.
+        if (self.data_source != "dxcluster"
+                and not self.cluster.has_pending_send()):
+            self._stop_cluster_session()
+
+    def _request_cluster_spot(self, call, freq_khz, comment):
+        """Chiamato dal dialogo dopo la conferma esplicita dell'utente."""
+        cfg, _changed = self._configure_cluster_client()
+        if not cfg["send_enabled"]:
+            self._on_cluster_send_finished({
+                "ok": False, "uncertain": False, "command": "", "response": [],
+                "message": ("Invio spot disattivato: attivalo in "
+                            "Impostazioni → Cluster."),
+            })
+            return
+        self.cluster.request_spot(
+            call, freq_khz, comment,
+            my_calls=(cfg["callsign"], self._my_callsign()))
+
+    def _test_cluster(self):
+        """Prova connessione e login al nodo (nessuno spot inviato)."""
+        host_text = self.cluster_host_edit.text().strip()
+        port = self.cluster_port_spin.value()
+        call = (self.cluster_call_edit.text().strip().upper()
+                or self._my_callsign())
+        password = self.cluster_password_edit.text()
+        try:
+            host, port = normalize_host_port(host_text, port)
+        except ValueError as exc:
+            self._show_cluster_test_result(False, str(exc))
+            return
+        if not valid_call(call):
+            self._show_cluster_test_result(
+                False, "Nominativo per il cluster mancante o non valido.")
+            return
+        if "\r" in password or "\n" in password:
+            self._show_cluster_test_result(
+                False, "La password non può contenere a capo.")
+            return
+        self._stop_cluster_test_client()
+        self.cluster_test_btn.setEnabled(False)
+        self.cluster_status_label.setText("Connessione di prova al nodo cluster…")
+        self.cluster_status_label.setStyleSheet(
+            "color: #8d9099; font-size: 11px;")
+        client = ClusterClient(self)
+        client.configure(host, port, call, password)
+        client.auto_reconnect = False
+        client.prompt_delay_ms = 400
+        self._cluster_test_client = client
+
+        def on_status(state, message, _client=client):
+            if self._cluster_test_client is not _client:
+                return
+            if state == "ready":
+                self._show_cluster_test_result(
+                    True, f"{message} (nessuno spot inviato).")
+                self._stop_cluster_test_client()
+            elif state in ("error", "disconnected"):
+                self._show_cluster_test_result(False, message)
+                self._stop_cluster_test_client()
+
+        client.status_changed.connect(on_status)
+        client.start(auto_reconnect=False)
+
+    def _show_cluster_test_result(self, ok, message):
+        if not hasattr(self, "cluster_status_label"):
+            return
+        self.cluster_test_btn.setEnabled(True)
+        self.cluster_status_label.setText(("✓ " if ok else "✗ ") + message)
+        self.cluster_status_label.setStyleSheet(
+            "color: #2e9e8b; font-size: 11px;" if ok
+            else "color: #d9534f; font-size: 11px;")
+
+    def _stop_cluster_test_client(self):
+        client = getattr(self, "_cluster_test_client", None)
+        self._cluster_test_client = None
+        if client is not None:
+            try:
+                client.status_changed.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            client.stop()
+            client.deleteLater()
+        if hasattr(self, "cluster_test_btn"):
+            self.cluster_test_btn.setEnabled(True)
+
     # ---------- Dati e Alert ----------
     def _get_alert_entries(self) -> list:
         """Voci alert estese: prefissi, '*' e filtro @banda (20)."""
@@ -2660,19 +3011,27 @@ class MainWindow(QMainWindow):
         if previous != source:
             labels = {
                 "cluster": "Cluster",
+                "dxcluster": "DX Cluster (telnet)",
                 "wsjtx": "Decodifiche WSJT-X",
                 "pskr": "PSK Reporter",
                 "sota": "SOTA",
                 "pota": "POTA",
+                "wwff": "WWFF",
             }
             self._source_switches.append((
                 datetime.now(timezone.utc),
                 f"— cambio sorgente: {labels.get(source, source)} —"))
             self._source_switches = self._source_switches[-5:]
         self.data_source = source
+        self.source_status_label.setStyleSheet("color: #888; font-size: 11px;")
         # Ferma il timer della sorgente precedente
         if hasattr(self, "timer"):
             self.timer.stop()
+        # La sessione DX Cluster resta aperta solo mentre la sorgente diretta
+        # è attiva (o finché c'è un invio in corso); l'invio la apre al bisogno.
+        if previous == "dxcluster" and source != "dxcluster":
+            if not self.cluster.has_pending_send():
+                self._stop_cluster_session()
         self._stop_wsjtx_listener()
         # Il listener UDP resta comunque attivo in ogni modalità: serve al
         # ponte verso WavelogGate (fine QSO incluso). Le decodifiche sono
@@ -2685,27 +3044,40 @@ class MainWindow(QMainWindow):
             self._prune_spots()
             self._apply_filter()
         elif self.data_source == "pskr":
-            self.pskr_provider.receiver_callsign = QSettings().value(
-                "user/pskr_receiver", "IZ0FIU", type=str)
+            self.pskr_provider.receiver_callsign = (
+                QSettings().value("user/pskr_receiver", "", type=str)
+                or self._my_callsign())
             self.source_status_label.setText(
                 f"PSK Reporter: ricezioni di {self.pskr_provider.receiver_callsign} "
                 "(aggiornamento ogni 10 minuti)…"
             )
             self._on_pskr_timer()
             self.pskr_timer.start()
-        elif self.data_source in ("sota", "pota"):
-            label = "SOTA" if self.data_source == "sota" else "POTA"
+        elif self.data_source in ("sota", "pota", "wwff"):
+            label = self._source_label(self.data_source)
             self.source_status_label.setText(
                 f"{label}: attivazioni in ascolto (aggiornamento ogni minuto)…"
             )
             if hasattr(self, "timer"):
                 self.timer.start(self.REFRESH_MS)
                 self.refresh()
+        elif self.data_source == "dxcluster":
+            self._configure_cluster_client()
+            self.cluster.start(auto_reconnect=True)
+            self._on_cluster_status(self.cluster.last_status,
+                                    self.cluster.status_message)
+            self._prune_spots()
+            self._apply_filter()
         else:  # cluster
             self.source_status_label.setText("")
             if hasattr(self, "timer"):
                 self.timer.start(self.REFRESH_MS)
                 self.refresh()
+
+    @staticmethod
+    def _source_label(source):
+        return {"sota": "SOTA", "pota": "POTA", "wwff": "WWFF"}.get(
+            source, source)
 
     def _on_pskr_timer(self):
         spots, error = self.pskr_provider.fetch(minutes=30)
@@ -2800,6 +3172,38 @@ class MainWindow(QMainWindow):
 
     def _apply_settings(self):
         """OK: applica e salva stazione, log ADIF, avvisi e sorgenti."""
+        # Cluster: valida host/porta, nominativo e password prima di salvare
+        try:
+            cl_host, cl_port = normalize_host_port(
+                self.cluster_host_edit.text(), self.cluster_port_spin.value())
+        except ValueError as exc:
+            QMessageBox.warning(self.settings_dialog, "Cluster", str(exc))
+            return
+        cl_call = self.cluster_call_edit.text().strip().upper()
+        cl_password = self.cluster_password_edit.text()
+        if "\r" in cl_password or "\n" in cl_password:
+            QMessageBox.warning(
+                self.settings_dialog, "Cluster",
+                "La password del cluster non può contenere a capo.")
+            return
+        if cl_call and not valid_call(cl_call):
+            QMessageBox.warning(
+                self.settings_dialog, "Cluster",
+                "Nominativo per il cluster non valido (es. IK1XYZ).")
+            return
+        # Per la validazione usa anche il nominativo appena digitato nella
+        # pagina Stazione (non ancora salvato in QSettings).
+        cl_effective_call = (cl_call
+                             or self.callsign_edit.text().strip().upper()
+                             or self.pskr_edit.text().strip().upper())
+        if self.cluster_send_cb.isChecked() and not valid_call(
+                cl_effective_call):
+            QMessageBox.warning(
+                self.settings_dialog, "Cluster",
+                "Per abilitare l'invio spot serve un nominativo valido: "
+                "compila il campo Nominativo cluster o quello della Stazione.")
+            return
+
         self._on_locator_changed()
         self._on_relay_changed()
         self._on_wsjtx_port_changed(self.port_spin.value())
@@ -2846,6 +3250,26 @@ class MainWindow(QMainWindow):
             QSettings().setValue("log/adif_path", new_adif)
             self._load_adif(notify=True)
 
+        # Cluster (telnet): salva e riavvia la sessione se i parametri cambiano
+        QSettings().setValue(CLUSTER_SET_HOST, cl_host)
+        QSettings().setValue(CLUSTER_SET_PORT, cl_port)
+        QSettings().setValue(CLUSTER_SET_CALLSIGN, cl_call)
+        QSettings().setValue(CLUSTER_SET_PASSWORD, cl_password)
+        QSettings().setValue(CLUSTER_SET_SEND_ENABLED,
+                             self.cluster_send_cb.isChecked())
+        QSettings().setValue(CLUSTER_SET_HIDE_SKIMMER,
+                             self.cluster_hide_skimmer_cb.isChecked())
+        cl_effective_call = cl_call or self._my_callsign()
+        cl_changed = self.cluster.configure(
+            cl_host, cl_port, cl_effective_call, cl_password)
+        if cl_changed and self.cluster.state != "disconnected":
+            self.cluster.stop()
+        if self.data_source == "dxcluster":
+            self._configure_cluster_client()
+            self.cluster.start(auto_reconnect=True)
+            self._on_cluster_status(self.cluster.last_status,
+                                    self.cluster.status_message)
+
         pskr = self.pskr_edit.text().strip().upper()
         QSettings().setValue("user/pskr_receiver", pskr)
         self.pskr_provider.receiver_callsign = pskr
@@ -2853,14 +3277,34 @@ class MainWindow(QMainWindow):
             self.wsjtx_listener.my_call = self._my_callsign()
         if self.data_source == "pskr":
             self._on_pskr_timer()   # aggiorna subito con il nuovo nominativo
+        self._apply_filter()        # es. filtro RBN/skimmer appena cambiato
         self.settings_dialog.accept()
 
     def _cancel_settings(self):
         """Annulla: ripristina i valori salvati nei campi."""
         s = QSettings()
+        if hasattr(self, "cluster_status_label"):
+            self._stop_cluster_test_client()
+            self.cluster_host_edit.setText(
+                s.value(CLUSTER_SET_HOST, CLUSTER_DEFAULT_HOST, type=str))
+            self.cluster_port_spin.setValue(
+                s.value(CLUSTER_SET_PORT, CLUSTER_DEFAULT_PORT, type=int))
+            self.cluster_call_edit.setText(
+                s.value(CLUSTER_SET_CALLSIGN, "", type=str))
+            self.cluster_password_edit.setText(
+                s.value(CLUSTER_SET_PASSWORD, "", type=str))
+            self.cluster_send_cb.setChecked(
+                s.value(CLUSTER_SET_SEND_ENABLED, False, type=bool))
+            self.cluster_hide_skimmer_cb.setChecked(
+                s.value(CLUSTER_SET_HIDE_SKIMMER, False, type=bool))
+            self.cluster_status_label.setText(
+                "La password è salvata in chiaro nelle impostazioni locali; "
+                "lasciala vuota se il nodo non la richiede.")
+            self.cluster_status_label.setStyleSheet(
+                "color: #8d9099; font-size: 11px;")
         self.locator_edit.setText(s.value("user/locator", "", type=str))
         self.callsign_edit.setText(s.value("user/callsign", "", type=str))
-        self.pskr_edit.setText(s.value("user/pskr_receiver", "IZ0FIU", type=str))
+        self.pskr_edit.setText(s.value("user/pskr_receiver", "", type=str))
         self.relay_edit.setText(s.value("source/relay_targets", "", type=str))
         self.port_spin.setValue(s.value("source/wsjtx_port", 2237, type=int))
         self.adif_path_edit.setText(s.value("log/adif_path", "", type=str))
@@ -3047,9 +3491,17 @@ class MainWindow(QMainWindow):
         if self.data_source == "pskr":
             self._on_pskr_timer()
             return
-        if self.data_source in ("sota", "pota"):
-            provider = (self.sota_provider if self.data_source == "sota"
-                        else self.pota_provider)
+        if self.data_source == "dxcluster":
+            # Gli spot arrivano in diretta dal socket telnet: nessun fetch.
+            self._prune_spots()
+            self._apply_filter()
+            return
+        if self.data_source in ("sota", "pota", "wwff"):
+            provider = {
+                "sota": self.sota_provider,
+                "pota": self.pota_provider,
+                "wwff": self.wwff_provider,
+            }[self.data_source]
             try:
                 new_spots = provider.fetch_spots(limit=500)
                 self._hide_error()
@@ -3135,10 +3587,17 @@ class MainWindow(QMainWindow):
 
             if self.current_mode:
                 filtered = [s for s in filtered if s.mode_category == self.current_mode]
-            # Il continente qui è quello dello spotter: per SOTA/POTA non ha
-            # senso (conta l'attivatore), come per le decodifiche WSJT-X.
-            if self.current_continent and self.data_source not in ("sota", "pota"):
+            # Il continente qui è quello dello spotter: per SOTA/POTA/WWFF non
+            # ha senso (conta l'attivatore), come per le decodifiche WSJT-X;
+            # il flusso telnet DX Cluster non riporta il continente spotter.
+            if self.current_continent and self.data_source not in (
+                    "sota", "pota", "wwff", "dxcluster"):
                 filtered = [s for s in filtered if s.spotter_continent == self.current_continent]
+
+        if (self.data_source == "dxcluster"
+                and QSettings().value(CLUSTER_SET_HIDE_SKIMMER, False,
+                                      type=bool)):
+            filtered = [s for s in filtered if not is_skimmer_spot(s)]
 
         if self.hidden_calls:
             filtered = [s for s in filtered
@@ -3177,12 +3636,14 @@ class MainWindow(QMainWindow):
         parts = [band_str]
         if self.data_source == "wsjtx":
             parts = ["decodifiche WSJT-X"]
-        elif self.data_source in ("sota", "pota"):
-            parts = ["attivazioni SOTA" if self.data_source == "sota"
-                     else "attivazioni POTA"]
+        elif self.data_source in ("sota", "pota", "wwff"):
+            parts = [f"attivazioni {self._source_label(self.data_source)}"]
             if self.current_mode: parts.append(self.current_mode)
-        elif self.current_mode: parts.append(self.current_mode)
-        if self.data_source not in ("wsjtx", "sota", "pota") and self.current_continent: parts.append(f"spotter {self.current_continent}")
+        elif self.current_mode:
+            parts.append(self.current_mode)
+        if self.data_source not in (
+                "wsjtx", "sota", "pota", "wwff", "dxcluster") and self.current_continent:
+            parts.append(f"spotter {self.current_continent}")
         if self.new_spots_cb.isChecked(): parts.append(f"solo nuovi ({self.age_slider.value()}m)")
         if hasattr(self, "search_edit") and self.search_edit.text().strip():
             parts.append(f"ricerca \"{self.search_edit.text().strip()}\"")

@@ -1,7 +1,7 @@
 """Provider PSK Reporter (https://pskreporter.info).
 
 Scarica le ricezioni caricate dal proprio WSJT-X ("Enable PSK Reporter spotting")
-e le trasforma in Spot per la mappa: per ogni report di IZ0FIU (receiver) sappiamo
+e le trasforma in Spot per la mappa: per ogni report del nominativo ricevitore sappiamo
 chi ha ricevuto (sender), con locator quando noto e altrimenti il centro DXCC.
 
 Nota di utilizzo: l'API ufficiale non andrebbe interrogata più spesso di

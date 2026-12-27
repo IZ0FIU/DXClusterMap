@@ -80,6 +80,8 @@ class Spot:
     spotter_flag: Optional[str] = None
     # True se la decodifica WSJT-X è indirizzata al nostro nominativo
     calling_me: bool = False
+    # True se lo spot arriva da un nodo automatico RBN/skimmer (DX Cluster)
+    is_skimmer: bool = False
     # Campi grezzi della decodifica WSJT-X (solo fonte wsjtx): servono a
     # ricostruire il datagramma Reply identico alla decodifica originale.
     wsjtx_id: str = ""

@@ -28,6 +28,7 @@ class SpotList(QTableWidget):
     spot_activated = Signal(object)
     spot_hide_requested = Signal(object)
     spot_search_requested = Signal(str)
+    spot_report_requested = Signal(object)
 
     def __init__(self):
         super().__init__(0, len(COLUMNS))
@@ -244,6 +245,10 @@ class SpotList(QTableWidget):
         if spot is None:
             return
         menu = QMenu(self)
+        act_report = menu.addAction(f"📡 Invia spot per {spot.dx_call}…")
+        act_report.triggered.connect(
+            lambda _checked=False, s=spot: self.spot_report_requested.emit(s))
+        menu.addSeparator()
         act_hide = menu.addAction(
             f"🚫 Nascondi nominativo {spot.dx_call}")
         act_hide.triggered.connect(

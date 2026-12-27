@@ -1,9 +1,9 @@
 # DX Cluster Map
 
 Mappa interattiva degli spot radioamatoriali per desktop: sorgenti multiple
-(Spothole, WSJT-X e PSK Reporter), satelliti in tempo reale, previsione dei
-passaggi, worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi
-sonori/vocali.
+(Spothole, DX Cluster telnet diretto con invio spot manuale, WSJT-X, PSK
+Reporter, SOTA/POTA/WWFF), satelliti in tempo reale, previsione dei passaggi,
+worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi sonori/vocali.
 
 [![Release](https://img.shields.io/github/v/release/IZ0FIU/dxcluster-map?color=ffb02e&label=versione)](https://github.com/IZ0FIU/dxcluster-map/releases/latest)
 [![Piattaforme](https://img.shields.io/badge/Windows%20%7C%20Linux-3a3c42)](#download)
@@ -72,10 +72,12 @@ python3 -m venv .venv
 
 ## Funzioni principali
 
-- **Sorgenti dati** — Spothole (cluster web), WSJT-X via UDP locale (porta
-  2237), PSK Reporter (polling ogni 10 minuti con backoff) e attivazioni
-  **SOTA/POTA** via Spothole v3 (doppio clic per sintonizzare); al cambio di
-  sorgente una **riga rossa** separa nella lista gli spot del blocco
+- **Sorgenti dati** — Spothole (cluster web), **DX Cluster via telnet
+  diretto** (ricezione in diretta dal nodo, con filtro opzionale per
+  RBN/skimmer e invio spot manuale), WSJT-X via UDP locale (porta 2237), PSK
+  Reporter (polling ogni 10 minuti con backoff) e attivazioni
+  **SOTA/POTA/WWFF** via Spothole v3 (doppio clic per sintonizzare); al cambio
+  di sorgente una **riga rossa** separa nella lista gli spot del blocco
   precedente da quelli nuovi, e le decodifiche WSJT-X non sono nascoste dai
   filtri banda/continente del cluster
 - **Ponte UDP** — inoltro byte-per-byte dei datagrammi WSJT-X ad altri
@@ -118,8 +120,8 @@ python3 -m venv .venv
 - **Interfaccia** — tema scuro/chiaro, dock spostabili, orologio UTC nella
   barra di stato, icona nel system tray
 - **Impostazioni a schede** — un unico dialogo con sezioni *Stazione*, *Log
-  ADIF*, *Avvisi*, *Filtri*, *Radio*, *Sorgenti* e *Aggiornamenti*; il menu
-  omonimo apre direttamente la sezione scelta
+  ADIF*, *Avvisi*, *Filtri*, *Radio*, *Cluster*, *Sorgenti* e
+  *Aggiornamenti*; il menu omonimo apre direttamente la sezione scelta
 
 ## Passaggi satelliti
 
@@ -191,7 +193,7 @@ usare **Prova**.
   letti in un'unica frase e una nuova voce non si sovrappone mai alla
   precedente
 - "Ti sta chiamando" riconosce le decodifiche WSJT-X indirizzate al tuo
-  nominativo (es. `W1ABC IZ0FIU -10`) e mostra anche una notifica di sistema
+  nominativo (es. `W1ABC IK1XYZ -10`) e mostra anche una notifica di sistema
 - Il campo **Nominativo** in *Impostazioni* è usato per questo controllo; se
   vuoto viene usato il nominativo di PSK Reporter
 
@@ -211,6 +213,55 @@ aperta):
 
 Le notifiche sono diradate (al massimo una ogni 10 secondi) per non
 intassare il telefono durante le raffiche di decodifiche FT8.
+
+## DX Cluster (telnet) e invio spot
+
+In *Impostazioni → Cluster* puoi configurare un nodo **DX Cluster** telnet
+(predefinito `dxc.w3lpl.net`, porta `23`; sono accettati anche `host:porta` e
+`telnet://host:porta`; altre alternative pubbliche sono ad esempio
+`ve7cc.net:23` e `dxusa.net:7300`):
+
+- **Nominativo cluster**: usato per il login e come spotter; se vuoto vale il
+  nominativo della Stazione (o quello di PSK Reporter).
+- **Password (facoltativa)**: serve solo se il nodo la richiede (ad esempio per
+  un login registrato); lasciala vuota se il nodo non la chiede. È salvata in
+  chiaro nelle impostazioni locali.
+- **Prova**: verifica connessione e login senza inviare alcuno spot.
+- **Nascondi gli spot automatici RBN/skimmer**: gli spot dei nodi automatici
+  (spotter con `-#`, commenti con skimmer/RBN o `CW … dB … WPM`) spariscono da
+  elenco e mappa solo nella sorgente DX Cluster.
+
+Scegliendo **DX Cluster (telnet)** come sorgente l'app apre **una sola**
+connessione verso il nodo, riceve gli spot in diretta (con deduplica dei
+doppioni ravvicinati) e si riconnette automaticamente con attesa crescente se
+la connessione cade. Il filtro continente dello spotter non si applica a questa
+sorgente perché il flusso telnet non riporta il continente dello spotter.
+Cambiando sorgente la sessione viene chiusa; se invece l'invio spot parte da
+un'altra sorgente, la sessione viene aperta al bisogno e richiusa subito dopo.
+
+**Invio spot manuale** (spento di default: va attivato con *Abilita invio spot
+manuale al cluster* in *Impostazioni → Cluster*):
+
+- si apre da **Cluster → Invia spot…**, dal pulsante **📡 Invia spot al
+  cluster…** nel Dettaglio oppure dal clic destro su uno spot dell'elenco;
+- il dialogo propone nominativo, frequenza e commento dello spot selezionato.
+  Per le decodifiche WSJT-X viene proposta la frequenza **dial** della radio
+  (non dial + offset audio) e un commento tipo `FT8 -12 dB`;
+- prima dell'invio compare l'**anteprima del comando** `DX <freq_kHz> <call>
+  [commento]` e serve una **conferma esplicita**; nessuno spot parte mai in
+  automatico dalle decodifiche;
+- il nominativo deve essere valido e non può essere il proprio (anche con
+  suffisso `/P`); la frequenza è arrotondata a 0,1 kHz e deve stare nelle bande
+  radioamatoriali riconosciute; il commento è solo ASCII stampabile, senza a
+  capo, massimo 100 caratteri;
+- limiti di sicurezza: uno spot ogni 10 secondi, nessun doppione dello stesso
+  nominativo/frequenza entro 10 minuti, massimo 30 spot l'ora;
+- l'esito viene letto dalla risposta del nodo fino al prompt. Se il nodo
+  rifiuta lo spot viene segnalato; se la connessione cade o non arriva conferma
+  l'esito resta **incerto** e lo spot **non viene reinviato automaticamente**.
+
+Il nodo predefinito è pubblico e non è gestito dal progetto: verifica le sue
+regole prima di inviare spot.
 
 ## Sintonizzazione radio (Hamlib)
 
@@ -283,8 +334,8 @@ per questa versione”.
 2. Indica il tuo **nominativo** in *Impostazioni → Nominativo* (per gli avvisi
    "ti sta chiamando")
 3. Controlla il percorso del **file ADIF** in *Impostazioni → File ADIF*
-4. Scegli la **Modalità operativa** nella barra dei filtri: Cluster, WSJT-X o
-   PSK Reporter
+4. Scegli la **Modalità operativa** nella barra dei filtri: Cluster, DX
+   Cluster (telnet), WSJT-X, PSK Reporter, SOTA, POTA o WWFF
 
 ## Sviluppo
 
