@@ -1792,6 +1792,7 @@ class MainWindow(QMainWindow):
         self.work_combo.currentIndexChanged.connect(self._on_work_filter_changed)
         self.map.point_clicked.connect(self._on_map_point_clicked)
         self.map.target_requested.connect(self._on_map_target_requested)
+        self.map.target_cleared.connect(self._on_map_target_cleared)
         self.map.offline_changed.connect(self._on_map_offline_changed)
         self.sound_cb.toggled.connect(self._on_sound_toggled)
         self.voice_cb.toggled.connect(self._on_voice_toggled)
@@ -2025,6 +2026,13 @@ class MainWindow(QMainWindow):
         self.target_edit.setText(loc)
         self._on_target_changed()
         self.statusBar().showMessage(f"Rotta verso {loc}", 4000)
+
+    def _on_map_target_cleared(self):
+        """Chiuso il banner del clic sulla mappa: rimuove rotta e target."""
+        self.target_edit.blockSignals(True)
+        self.target_edit.setText("")
+        self.target_edit.blockSignals(False)
+        self._on_target_changed()
 
     def _on_map_offline_changed(self, offline):
         self._map_offline = bool(offline)

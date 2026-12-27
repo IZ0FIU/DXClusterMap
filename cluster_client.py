@@ -44,6 +44,7 @@ SEND_MIN_INTERVAL_S = 10       # tra due invii
 SEND_DUP_WINDOW_S = 600        # stesso nominativo+frequenza
 SEND_MAX_PER_HOUR = 30         # tetto orario
 MAX_BANDS_FREQ = max(high for _n, _l, high in BANDS)
+HISTORY_COMMAND = "SH/DX 30"   # comando fisso di sola lettura dopo il login
 
 # Modi riconoscibili nel commento di uno spot cluster
 MODE_TOKENS = (
@@ -59,6 +60,24 @@ _DX_RE = re.compile(
     r"([A-Za-z0-9/]{2,16})(?:\s+(.*))?$",
     re.IGNORECASE,
 )
+# Riga tabellare DX Spider (dump dei ultimi spot al login o risposta SH/DX):
+#   14042.6 VE7NZ  27-Dec-2026 1605Z commento   <SPOTTER>
+_DXSPIDER_TABLE_RE = re.compile(
+    r"^\s*([0-9]{1,7}(?:[.,][0-9]{1,3})?)\s+"
+    r"([A-Za-z0-9/]{2,16})\s+"
+    r"([0-9]{1,2})-([A-Za-z]{3})-([0-9]{4})\s+"
+    r"([0-9]{3,4})Z\s+"
+    r"(.*?)\s*<([A-Za-z0-9][A-Za-z0-9/#\-]{1,24})>\s*$"
+)
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+# Nominativi accettati negli spot ricevuti: anche nominativi speciali di
+# evento più lunghi del normale (es. II0YOTA, EO35UARL, RAEM), sempre con
+# soli caratteri sicuri e massimo 16 caratteri.
+_CLUSTER_CALL_RE = re.compile(
+    r"^(?:[A-Z0-9]{1,4}/)?[A-Z0-9]{2,12}(?:/[A-Z0-9]{1,4})?$")
 _LOGIN_PROMPT_RE = re.compile(
     r"(?:log\s*in|login|callsign|call\s*sign|call|user\s*name|username)"
     r"\s*[:>]\s*$", re.IGNORECASE)
@@ -179,6 +198,23 @@ def is_skimmer_spot(spot) -> bool:
                                  getattr(spot, "comment", "")))
 
 
+def valid_cluster_call(call) -> bool:
+    """True se il nominativo è plausibile per uno spot ricevuto dal cluster.
+
+    Accetta anche nominativi speciali di evento (es. II0YOTA, EO35UARL,
+    RAEM), mantenendo solo caratteri sicuri e al massimo 16 caratteri.
+    """
+    text = str(call or "").strip().upper()
+    if not (3 <= len(text) <= 16) or not _CLUSTER_CALL_RE.match(text):
+        return False
+    return any(ch.isalpha() for ch in text)
+
+
+def _valid_spotter(spotter: str) -> bool:
+    return (len(spotter) >= 3
+            and re.match(r"^[A-Z0-9][A-Z0-9/#\-]*$", spotter) is not None)
+
+
 def parse_dx_line(line: str) -> Optional[dict]:
     """Analizza una riga ``DX de SPOTTER: 14074.0 CALL commento``.
 
@@ -203,9 +239,9 @@ def parse_dx_line(line: str) -> Optional[dict]:
     if not (100.0 <= freq_khz <= 1_300_000.0):
         return None
     # Il nominativo DX deve essere plausibile (niente testo arbitrario)
-    if not valid_call(dx_call):
+    if not valid_cluster_call(dx_call):
         return None
-    if len(spotter) < 3 or not re.match(r"^[A-Z0-9][A-Z0-9/#\-]*$", spotter):
+    if not _valid_spotter(spotter):
         return None
     return {
         "spotter": spotter[:24],
@@ -213,6 +249,53 @@ def parse_dx_line(line: str) -> Optional[dict]:
         "dx_call": dx_call[:16],
         "comment": comment,
         "mode": mode_from_comment(comment),
+    }
+
+
+def parse_table_spot_line(line: str) -> Optional[dict]:
+    """Analizza una riga tabellare DX Spider (dump login o risposta SH/DX).
+
+    Formato: ``14042.6 VE7NZ  27-Dec-2026 1605Z commento <SPOTTER>``.
+    Ritorna lo stesso dict di :func:`parse_dx_line`, più ``timestamp`` UTC.
+    """
+    if not line:
+        return None
+    text = "".join(ch for ch in line.strip() if 32 <= ord(ch) <= 126)
+    if not text or text.upper().startswith("DX DE "):
+        return None
+    m = _DXSPIDER_TABLE_RE.match(text[:400])
+    if not m:
+        return None
+    try:
+        freq_khz = float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    dx_call = m.group(2).strip().upper()
+    spotter = m.group(8).strip().upper()
+    if not (100.0 <= freq_khz <= 1_300_000.0):
+        return None
+    if not valid_cluster_call(dx_call) or not _valid_spotter(spotter):
+        return None
+    timestamp = None
+    month = _MONTHS.get(m.group(4).lower())
+    if month:
+        try:
+            hhmm = m.group(6)
+            hh, mm = int(hhmm[:-2]), int(hhmm[-2:])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                timestamp = datetime(
+                    int(m.group(5)), month, int(m.group(3)), hh, mm,
+                    tzinfo=timezone.utc)
+        except ValueError:
+            timestamp = None
+    comment = re.sub(r"\s+", " ", (m.group(7) or "").strip())[:MAX_COMMENT_LEN]
+    return {
+        "spotter": spotter[:24],
+        "freq_khz": freq_khz,
+        "dx_call": dx_call[:16],
+        "comment": comment,
+        "mode": mode_from_comment(comment),
+        "timestamp": timestamp,
     }
 
 
@@ -385,6 +468,8 @@ class ClusterClient(QObject):
         self._closing = False
         self._seen = {}
         self._pending = None
+        self._initial_spots = []
+        self._history_sent = False
 
         self._sock = QTcpSocket(self)
         self._sock.connected.connect(self._on_connected)
@@ -493,6 +578,8 @@ class ClusterClient(QObject):
         finally:
             self._closing = False
         self._buf = ""
+        self._initial_spots = []
+        self._history_sent = False
         self._set_state("disconnected")
         self._reconnect_attempt = 0
         if was_active:
@@ -510,6 +597,8 @@ class ClusterClient(QObject):
         self._buf = ""
         self._sent_call = False
         self._sent_pass = False
+        self._initial_spots = []
+        self._history_sent = False
         self._set_state("connecting")
         self._emit_status("connecting", f"Connessione a {self.host}:{self.port}…")
         self._connect_timer.start(self.connect_timeout_ms)
@@ -662,9 +751,20 @@ class ClusterClient(QObject):
         self.status_message = (f"Connesso a {self.host}:{self.port} "
                                f"come {self.callsign}")
         self.status_changed.emit("ready", self.status_message)
+        # Spot tabellari inviati da DX Spider subito dopo il login.
+        initial = self._initial_spots
+        self._initial_spots = []
+        for parsed in initial:
+            self._handle_dx(parsed)
         pending = self._pending
         if pending is not None and not pending.get("written"):
             self._write_pending()
+        elif not self._history_sent:
+            # Carica gli ultimi spot come il portale web (comando fisso di
+            # sola lettura; se il nodo non lo supporta risponde con un errore
+            # che viene semplicemente ignorato).
+            self._history_sent = True
+            self._send_raw(HISTORY_COMMAND)
 
     def _fail_login(self, message: str):
         """Login rifiutato o non possibile: niente retry automatico."""
@@ -678,6 +778,7 @@ class ClusterClient(QObject):
         finally:
             self._closing = False
         self._buf = ""
+        self._initial_spots = []
         self._set_state("disconnected")
         self._fail_pending(f"{message} Spot non inviato.", uncertain=False)
         self._emit_status("error", message)
@@ -754,11 +855,18 @@ class ClusterClient(QObject):
 
     def _handle_line(self, line: str):
         if self._state in ("login", "password"):
+            # DX Spider manda gli ultimi spot in formato tabellare prima del
+            # prompt di login: li conserviamo per emetterli appena pronti.
+            if self._sent_call:
+                parsed_initial = parse_table_spot_line(line)
+                if parsed_initial:
+                    self._initial_spots.append(parsed_initial)
+                    return
             self._handle_login_line(line)
             return
         if self._state != "ready":
             return
-        parsed = parse_dx_line(line)
+        parsed = parse_dx_line(line) or parse_table_spot_line(line)
         if parsed:
             if self._pending is not None and self._is_pending_echo(parsed):
                 return  # eco del nostro comando: non è una risposta del nodo
@@ -817,7 +925,8 @@ class ClusterClient(QObject):
         self._seen[key] = now
         spot = dx_line_to_spot(
             f"DX de {parsed['spotter']}: {parsed['freq_khz']:.1f} "
-            f"{parsed['dx_call']} {parsed['comment']}".strip())
+            f"{parsed['dx_call']} {parsed['comment']}".strip(),
+            timestamp=parsed.get("timestamp"))
         if spot is None:
             return
         self.spots_received += 1

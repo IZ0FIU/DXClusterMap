@@ -50,6 +50,7 @@ class MapBridge(QObject):
 
     pointClicked = Signal(float, float)
     targetRequested = Signal(str)
+    targetCleared = Signal()
     offlineModeChanged = Signal(bool)
 
     @Slot(float, float)
@@ -59,6 +60,10 @@ class MapBridge(QObject):
     @Slot(str)
     def setTarget(self, locator):
         self.targetRequested.emit(str(locator))
+
+    @Slot()
+    def clearTarget(self):
+        self.targetCleared.emit()
 
     @Slot(bool)
     def setOffline(self, offline):
@@ -501,11 +506,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     // --- ROTTA VERSO TARGET (16) ---
     let routeLine = null;
     let routeMarker = null;
+    let routeFromPopup = false;
+    let pendingRouteLocator = null;
 
     window.showRoute = function(lat, lng) {
       if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
       if (routeMarker) { map.removeLayer(routeMarker); routeMarker = null; }
       if (userLat === null || userLng === null) return false;
+
+      // La rotta è legata al banner del clic sulla mappa solo se il locator
+      // richiesto coincide con quello del clic; una rotta impostata a mano
+      // dalla barra filtri resta invece indipendente dal banner.
+      const shownLoc = latLngToLocator(lat, lng, 6);
+      routeFromPopup = !!(pendingRouteLocator && pendingRouteLocator === shownLoc);
+      pendingRouteLocator = null;
 
       const curvePoints = getGreatCirclePoints(userLat, userLng, lat, lng);
       const segments = [];
@@ -536,6 +550,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     window.clearRoute = function() {
       if (routeLine) { map.removeLayer(routeLine); routeLine = null; }
       if (routeMarker) { map.removeLayer(routeMarker); routeMarker = null; }
+      routeFromPopup = false;
+      pendingRouteLocator = null;
     };
 
     // --- HEATMAP PER QUADRATO GRIGLIA (26) ---
@@ -593,6 +609,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     // --- CLIC SULLA MAPPA: coordinate, locator, distanza e rotta ---
     let clickMarker = null;
+    let clickPopup = null;
 
     function pointInfoHtml(lat, lng) {
       const loc = latLngToLocator(lat, lng, 6);
@@ -610,15 +627,24 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     window.routeToLocator = function(loc) {
       if (bridge && bridge.setTarget) {
-        bridge.setTarget(String(loc || "").toUpperCase());
+        const target = String(loc || "").toUpperCase();
+        pendingRouteLocator = target;
+        bridge.setTarget(target);
         return true;
       }
+      pendingRouteLocator = null;
       return false;
     };
 
     map.on('click', function(e) {
       const lat = e.latlng.lat;
       const lng = e.latlng.lng;
+      // Un nuovo clic sulla mappa chiude di fatto il banner precedente:
+      // se la rotta blu veniva da quel banner, va rimossa insieme al target.
+      if (routeFromPopup) {
+        window.clearRoute();
+        if (bridge && bridge.clearTarget) bridge.clearTarget();
+      }
       if (clickMarker) {
         clickMarker.setLatLng([lat, lng]);
       } else {
@@ -630,8 +656,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       clearPath();
       clickMarker.unbindPopup();
       clickMarker.bindPopup(pointInfoHtml(lat, lng));
+      clickPopup = clickMarker.getPopup();
       clickMarker.openPopup();
-      const popupEl = clickMarker.getPopup() && clickMarker.getPopup().getElement();
+      const popupEl = clickPopup && clickPopup.getElement();
       const btn = popupEl && popupEl.querySelector('.route-btn');
       if (btn) {
         btn.addEventListener('click', function(ev) {
@@ -640,6 +667,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
       }
       if (bridge && bridge.mapClicked) bridge.mapClicked(lat, lng);
+    });
+
+    // Chiusura del banner del clic (X o nuovo clic): se la rotta blu era
+    // stata tracciata da quel banner, sparisce anche la rotta e il target
+    // viene svuotato anche nella barra filtri e nelle impostazioni.
+    map.on('popupclose', function(e) {
+      if (!clickPopup || e.popup !== clickPopup) return;
+      clickPopup = null;
+      if (routeFromPopup) {
+        window.clearRoute();
+        if (bridge && bridge.clearTarget) bridge.clearTarget();
+      }
     });
 
     // --- MARKER E CLUSTER ---
@@ -897,6 +936,7 @@ HTML = _build_html()
 class MapView(QWebEngineView):
     point_clicked = Signal(float, float)
     target_requested = Signal(str)
+    target_cleared = Signal()
     offline_changed = Signal(bool)
 
     def __init__(self):
@@ -909,6 +949,7 @@ class MapView(QWebEngineView):
         self.page().setWebChannel(self._channel)
         self._bridge.pointClicked.connect(self.point_clicked)
         self._bridge.targetRequested.connect(self.target_requested)
+        self._bridge.targetCleared.connect(self.target_cleared)
         self._bridge.offlineModeChanged.connect(self.offline_changed)
         self.setHtml(HTML, QUrl("https://spothole.app/"))
 

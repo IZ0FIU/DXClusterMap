@@ -174,7 +174,10 @@ filtro **Da lavorare**:
 Cliccando un punto libero della mappa compare un popup con coordinate,
 **locator Maidenhead**, distanza e azimut dalla tua stazione e il pulsante
 **Rotta verso** (imposta il target e disegna la rotta a grande cerchio). Le
-stesse informazioni del punto restano nella barra di stato.
+stesse informazioni del punto restano nella barra di stato. Chiudendo il popup
+con la **X** (o cliccando un altro punto) la rotta blu e il target vengono
+rimossi; una rotta impostata a mano dal campo **Rotta verso** resta invece
+indipendente dal popup.
 
 ## Avvisi sonori e vocali
 
@@ -234,7 +237,12 @@ In *Impostazioni → Cluster* puoi configurare un nodo **DX Cluster** telnet
 Scegliendo **DX Cluster (telnet)** come sorgente l'app apre **una sola**
 connessione verso il nodo, riceve gli spot in diretta (con deduplica dei
 doppioni ravvicinati) e si riconnette automaticamente con attesa crescente se
-la connessione cade. Il filtro continente dello spotter non si applica a questa
+la connessione cade. Dopo il login legge gli ultimi spot inviati dal nodo in
+formato tabellare (tipici di DX Spider) e invia il solo comando fisso di sola
+lettura `SH/DX 30` per caricare gli ultimi 30 spot, così da partire con uno
+storico simile al portale web del nodo; gli spot ricevuti accettano anche i
+nominativi speciali di evento più lunghi del normale (es. `II0YOTA`,
+`EO35UARL`, `RAEM`). Il filtro continente dello spotter non si applica a questa
 sorgente perché il flusso telnet non riporta il continente dello spotter.
 Cambiando sorgente la sessione viene chiusa; se invece l'invio spot parte da
 un'altra sorgente, la sessione viene aperta al bisogno e richiusa subito dopo.

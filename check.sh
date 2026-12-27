@@ -1131,6 +1131,17 @@ try:
     w._on_map_target_requested("BOH")
     assert w.target_edit.text() == "KM04", "locator non valido accettato"
 
+    # Chiusura del banner del clic sulla mappa: sparisce rotta e target
+    _clr_sig = []
+    w.map.target_cleared.connect(lambda: _clr_sig.append(True))
+    w.map._bridge.clearTarget()
+    assert _clr_sig == [True], "segnale target_cleared non emesso dal ponte"
+    w._on_map_target_cleared()
+    assert w.target_edit.text() == "", "target non svuotato chiudendo il banner"
+    assert w.target_info.text() == "", "info rotta non svuotata chiudendo il banner"
+    assert _g1_qs.value("user/target_locator", "", type=str) == "", \
+        "locator target ancora salvato dopo la chiusura del banner"
+
     # Dettaglio: locator e azimut
     w._show_spot_details(_g1_it)
     assert w.lbl_locator.text() == "JN61GV", "locator assente nel dettaglio"
@@ -1146,7 +1157,8 @@ try:
         assert _bad not in _mv.HTML, f"CDN ancora presente nella mappa: {_bad}"
     for _mark in ("QWebChannel", "setOfflineFallback", "WORLD_GEOJSON",
                   "latLngToLocator", "L.markerClusterGroup", "leaflet-heat",
-                  "data:image/png;base64,"):
+                  "data:image/png;base64,", "popupclose", "clearTarget",
+                  "routeFromPopup", "pendingRouteLocator"):
         assert _mark in _mv.HTML, f"mappa locale incompleta: {_mark}"
     assert "/*__" not in _mv.HTML, "placeholder non sostituito nell'HTML"
     assert '"2m": "#7cfc00"' in _mv.HTML, "legenda bande non aggiornata"
@@ -1170,7 +1182,8 @@ try:
     assert "('vendor', 'vendor')" in _spec, \
         "vendor non incluso nel pacchetto PyInstaller"
     # Il ponte JS -> Python è collegato anche lato Python
-    assert hasattr(w.map, "point_clicked") and hasattr(w.map, "target_requested"), \
+    assert hasattr(w.map, "point_clicked") and hasattr(w.map, "target_requested") \
+        and hasattr(w.map, "target_cleared"), \
         "segnali del ponte mappa mancanti"
 finally:
     w._search_timer.stop()
@@ -1224,9 +1237,10 @@ finally:
 from cluster_client import (
     ClusterClient as _CC, SpotRateLimiter as _SRL,
     validate_spot_input as _vspot, parse_dx_line as _pdx,
+    parse_table_spot_line as _ptable,
     dx_line_to_spot as _dxspot, normalize_host_port as _nhp,
     strip_telnet as _stt, is_skimmer_source as _iss,
-    get_cluster_config as _gcc,
+    get_cluster_config as _gcc, valid_cluster_call as _vcc,
 )
 
 # Parser: righe DX de valide, bordi/spazi, mode, skimmer; righe anomale escluse
@@ -1240,6 +1254,39 @@ assert _pdx("DX de SPOTTER: 14074.0 <script> x") is None, \
     "nominativo non valido accettato dal parser"
 assert _pdx("WWV de W1AW: ...") is None, "riga non spot accettata"
 assert _pdx("DX de W1XYZ: 2000000.0 K1ABC CW") is None, "frequenza assurda accettata"
+# Nominativi speciali di evento accettati (anche >7 caratteri o senza cifre)
+for _sp_call in ("II0YOTA", "EO35UARL", "EN35UARL", "OL26YOTA", "GB26YOTA",
+                 "PD26HOHOHO", "UR2680YL", "YUHA7UBF", "AO26YOTA", "RAEM",
+                 "STEP", "RAC"):
+    _ps = _pdx(f"DX de W1XYZ: 14074.0 {_sp_call} FT8 -10 dB")
+    assert _ps and _ps["dx_call"] == _sp_call, \
+        f"nominativo speciale rifiutato dal parser: {_sp_call}"
+assert not _vcc("A" * 17) and not _vcc("12345") and not _vcc("AB"), \
+    "validazione nominativo cluster troppo permissiva"
+assert _pdx("DX de W1XYZ: 14074.0 " + "A" * 17 + " CW") is None, \
+    "nominativo oltre 16 caratteri accettato dal parser"
+
+# Righe tabellari DX Spider (dump iniziale e risposta SH/DX)
+_t1 = _ptable("   7005.3 W7WA        27-Dec-2026 1611Z CQ DX ...                     <ON7PQ>")
+assert _t1 and _t1["freq_khz"] == 7005.3 and _t1["dx_call"] == "W7WA" \
+    and _t1["spotter"] == "ON7PQ" and _t1["comment"] == "CQ DX ..." \
+    and _t1["timestamp"] == _dt(2026, 12, 27, 16, 11, tzinfo=_tz.utc), \
+    f"riga tabellare DX Spider errata: {_t1}"
+_t2 = _ptable(" 144240.0 K7Y0        27-Dec-2026 1602Z DN13UP<>CN85 5-1 TNX          <K7SMA>")
+assert _t2 and _t2["freq_khz"] == 144240.0 and _t2["dx_call"] == "K7Y0" \
+    and _t2["comment"] == "DN13UP<>CN85 5-1 TNX", \
+    f"riga tabellare con commento speciale errata: {_t2}"
+_t3 = _ptable("    3573.0 SQ9AWN      27-Dec-2026 1611Z https://radiodyplom.pl/ses/32<SQ9AWN>")
+assert _t3 and _t3["comment"] == "https://radiodyplom.pl/ses/32" \
+    and _t3["spotter"] == "SQ9AWN", f"riga tabellare senza spazio errata: {_t3}"
+_t4 = _ptable("  14220.0 EN35UARL    27-Dec-2026 1517Z USB JO01md -> KN59rb  <G3MLO>")
+assert _t4 and _t4["dx_call"] == "EN35UARL" and _t4["mode"] == "USB" \
+    and _t4["comment"] == "USB JO01md -> KN59rb", \
+    f"riga tabellare con nominativo speciale errata: {_t4}"
+assert _ptable("DX de W1XYZ: 14074.0 K1ABC CW") is None, \
+    "riga DX de interpretata come tabellare"
+assert _ptable("Callsigns connected to IZ3MEZ-8") is None, \
+    "riga non spot interpretata come tabellare"
 assert _stt(b"\xff\xfb\x01login: \xff\xfa\x01abc\xff\xf0\xff\xfd\x03") == b"login: ", \
     "rimozione sequenze telnet IAC errata"
 assert _iss("W3LPL-#", "") and _iss("W1XYZ", "RBN spot") \
@@ -1312,15 +1359,18 @@ for _bad_host, _bad_port in (("", 23), ("host con spazi", 23), ("host", 0),
 class _FakeCluster:
     """Nodo DX Cluster finto su 127.0.0.1 (nessun nodo pubblico contattato)."""
 
-    def __init__(self, password=None, mode="accept"):
+    def __init__(self, password=None, mode="accept", initial=None, history=None):
         self.password = password
         self.mode = mode  # accept / reject / drop / silent / echo
+        self.initial = list(initial or [])    # righe tabellari al login
+        self.history = list(history or [])    # righe tabellari per SH/DX
         self.sock = _socket.socket()
         self.sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(5)
         self.port = self.sock.getsockname()[1]
         self.calls, self.pws, self.commands, self.conns = [], [], [], []
+        self.all_lines = []
         self.lock = _threading.Lock()
         self.alive = True
         _threading.Thread(target=self._serve, daemon=True).start()
@@ -1360,6 +1410,8 @@ class _FakeCluster:
                     conn.close()
                     return
             conn.sendall(b"Welcome to fake cluster\r\n")
+            for row in self.initial:
+                conn.sendall((row + "\r\n").encode())
             prompt = f"{call} de DB0FAKE>\r\n".encode()
             conn.sendall(prompt)
             while self.alive:
@@ -1367,6 +1419,12 @@ class _FakeCluster:
                 if not line:
                     return
                 text = line.decode(errors="replace").strip()
+                with self.lock:
+                    self.all_lines.append(text)
+                if text.upper().startswith("SH/DX"):
+                    data = "".join(row + "\r\n" for row in self.history)
+                    conn.sendall(data.encode() + prompt)
+                    continue
                 if text.startswith("DX "):
                     with self.lock:
                         self.commands.append(text)
@@ -1481,6 +1539,38 @@ try:
     assert w.wwff_provider.activity == "WWFF", "provider WWFF non configurato"
     assert isinstance(w.cluster, _CC), "client cluster non inizializzato"
 
+    # Login con dump tabellare + SH/DX 30: spot iniziali e storico caricati
+    _srv0 = _FakeCluster(
+        initial=[
+            "  14042.6 VE7NZ       27-Dec-2026 1605Z BC                            <VE4DL>",
+            "   7187.0 OM1RI       27-Dec-2026 1602Z                              <SV3IBP>",
+        ],
+        history=[
+            " 144240.0 K7Y0        27-Dec-2026 1602Z DN13UP<>CN85 5-1 TNX          <K7SMA>",
+            "  14220.0 EN35UARL    27-Dec-2026 1517Z USB JO01md -> KN59rb      <G3MLO>",
+            "  14074.0 RAEM        27-Dec-2026 1510Z CW                        <W1XYZ>",
+        ])
+    _la_servers.append(_srv0)
+    _cl0 = _CC()
+    _la_clients.append(_cl0)
+    _cl0.configure("127.0.0.1", _srv0.port, "IK1FIU", "")
+    _cl0.prompt_delay_ms = 300
+    _sp0 = []
+    _cl0.spot_received.connect(_sp0.append)
+    assert _cl0.start(auto_reconnect=False), "avvio client cluster (storico) fallito"
+    assert _la_wait(lambda: _cl0.state == "ready"), "login client storico fallito"
+    assert _la_wait(lambda: len(_sp0) >= 5), \
+        f"spot da dump iniziale/SH/DX non ricevuti: {len(_sp0)}"
+    assert _la_wait(lambda: "SH/DX 30" in _srv0.all_lines), \
+        "comando fisso SH/DX 30 non inviato al login"
+    assert [s.dx_call for s in _sp0] == ["VE7NZ", "OM1RI", "K7Y0", "EN35UARL", "RAEM"], \
+        f"spot iniziali/storico errati: {[s.dx_call for s in _sp0]}"
+    assert _sp0[0].timestamp == _dt(2026, 12, 27, 16, 5, tzinfo=_tz.utc), \
+        f"timestamp spot tabellare errato: {_sp0[0].timestamp}"
+    assert _sp0[3].mode == "USB", "modo da riga tabellare errato"
+    _cl0.stop()
+    _srv0.close()
+
     # Prove dirette del client contro il nodo finto: login, ricezione, dedupe
     _srv1 = _FakeCluster()
     _la_servers.append(_srv1)
@@ -1496,6 +1586,8 @@ try:
     assert _la_wait(lambda: _cl1.state == "ready"), f"login cluster fallito: {_st1}"
     assert _srv1.calls == ["IK1FIU"], "nominativo di login errato"
     assert _srv1.pws == [], "password inviata a un nodo che non la chiede"
+    assert _la_wait(lambda: "SH/DX 30" in _srv1.all_lines), \
+        "SH/DX 30 non inviato al nodo dopo il login"
     _srv1.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")
     _srv1.push("DX de W1XYZ: 14074.0 K1ABC FT8 -10 dB")  # doppione
     _srv1.push("DX de G3ABC: 7010.0 G4XYZ CW 599")
