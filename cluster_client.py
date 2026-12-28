@@ -19,7 +19,7 @@ from PySide6.QtCore import QObject, QSettings, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 
 from adif_log import normalize_call
-from dxcc_table import lookup_dxcc
+from dxcc_table import lookup_dxcc, continent_for_call
 from map_view import valid_call
 from models import BANDS, Spot, band_from_freq
 
@@ -312,9 +312,11 @@ def dx_line_to_spot(line: str, timestamp: Optional[datetime] = None) -> Optional
     if hit:
         lat, lng, country = hit
     spotter_country = None
+    spotter_continent = None
     spotter_hit = lookup_dxcc(spotter.rstrip("-#"))
     if spotter_hit:
         spotter_country = spotter_hit[2]
+        spotter_continent = continent_for_call(spotter.rstrip("-#"))
     return Spot(
         spotter=spotter,
         dx_call=dx_call,
@@ -327,6 +329,7 @@ def dx_line_to_spot(line: str, timestamp: Optional[datetime] = None) -> Optional
         country=country,
         source="dxcluster",
         spotter_country=spotter_country,
+        spotter_continent=spotter_continent,
         is_skimmer=is_skimmer_source(spotter, parsed["comment"]),
     )
 

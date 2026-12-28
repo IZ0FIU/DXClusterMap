@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from adif_log import (AdifLog, NEW_BAND, NEW_CALL, NEW_COUNTRY, WORKED,
                       WORK_FILTERS, default_adif_path, matches_work_filter,
                       normalize_call)
+from dxcc_table import continent_for_call
 from alerts_audio import AlertSounds
 from geo import (maidenhead_to_latlon, haversine_km, initial_bearing,
                  latlon_to_maidenhead, maidenhead_square_center, sunrise_sunset)
@@ -128,6 +129,8 @@ CONTINENTS = [
     ("Sud America", "SA"), ("Asia", "AS"), ("Africa", "AF"),
     ("Oceania", "OC"), ("Antartide", "AN"),
 ]
+CONTINENT_CHOICES = [(code, label) for label, code in CONTINENTS if code]
+CONTINENT_CODES = [code for code, _label in CONTINENT_CHOICES]
 
 # QSY rapidi per banda (frequenze di dial più usate, kHz).
 # I modi digitali vengono inviati alla radio come USB-D (PKTUSB).
@@ -194,7 +197,7 @@ _GUIDE_HTML = """
 <h3>Funzioni principali</h3>
 <ul>
 <li><b>Sorgenti multiple</b> — Cluster (Spothole), DX Cluster via telnet, WSJT-X, PSK Reporter, SOTA, POTA e WWFF.</li>
-<li><b>Filtri</b> — pillole banda, chip modo (Tutti / CW / Fonia / Digitale), continente, ricerca testuale, <i>Da lavorare</i> (log ADIF), nominativi nascosti, età massima e solo spot nuovi.</li>
+<li><b>Filtri</b> — pillole banda, chip modo (Tutti / CW / Fonia / Digitale), <b>continenti dello spotter</b> (menu <i>Spot da</i> o <i>Impostazioni → Filtri</i>: togli la spunta per escludere NA, EU, AS, SA, AF, OC, AN), ricerca testuale, <i>Da lavorare</i> (log ADIF), nominativi nascosti, età massima e solo spot nuovi.</li>
 <li><b>Mappa 2D e Globo 3D</b> — clic sulla mappa per coordinate, locator, distanza/azimut e <i>Rotta verso</i>; nel globo 3D trascina per ruotare, usa la rotella per lo zoom e clicca un marker per aprire il dettaglio. La linea di collegamento è una sola: segue lo spot attivo e passa automaticamente al nuovo spot in arrivo.</li>
 <li><b>Dettaglio stazione</b> — cliccando uno spot si apre a destra: nominativo, paese, frequenza, modo, stato log ADIF, spotter, distanza e locator. Da lì puoi sintonizzare la radio, cercare su QRZ, copiare le info, nascondere il nominativo o inviare uno spot manuale.</li>
 <li><b>WSJT-X: rispondere a una decodifica</b> — con la sorgente <b>WSJT-X</b> attiva, fai <b>doppio clic</b> su una decodifica nell'elenco (con l'opzione attiva in <i>Impostazioni → Radio</i>). L'app invia a WSJT-X il comando <i>Reply</i> della decodifica, come il doppio clic nella <i>Band Activity</i>: per un <b>CQ/QRZ</b> WSJT-X imposta DX Call e avvia la chiamata; per altre decodifiche prepara il QSO ma richiede <b>Enable Tx</b> in WSJT-X. Serve <i>Accept UDP requests</i> attivo in WSJT-X (Settings → Reporting).</li>
@@ -230,6 +233,7 @@ class MainWindow(QMainWindow):
         self.all_spots = []
         self.current_mode = None
         self.current_continent = None
+        self.selected_continents = set(CONTINENT_CODES)
         self._map_ready = False   # True quando la pagina Leaflet è pronta
         self.last_refresh_ts = None
         self._notified_ids = set()
@@ -925,12 +929,38 @@ class MainWindow(QMainWindow):
         self.mode_combo.setMinimumWidth(86)
         h.addWidget(self._labeled_field("Modi", self.mode_combo))
 
-        # Filtro Continente
-        self.cont_combo = QComboBox()
-        for label, code in CONTINENTS:
-            self.cont_combo.addItem(label, userData=code)
-        self.cont_combo.setMinimumWidth(100)
-        h.addWidget(self._labeled_field("Spot da", self.cont_combo))
+        # Filtro Continenti (selezione multipla: togli la spunta per escludere)
+        self.continent_btn = QToolButton()
+        self.continent_btn.setText("Tutti")
+        self.continent_btn.setMinimumWidth(110)
+        self.continent_btn.setPopupMode(QToolButton.InstantPopup)
+        self.continent_btn.setToolTip(
+            "Continenti dello spotter da mostrare: togli la spunta per "
+            "escludere un continente (es. NA, EU, AS…).")
+        self.continent_menu = QMenu(self.continent_btn)
+        act_all_c = self.continent_menu.addAction("Seleziona tutti")
+        act_all_c.triggered.connect(self._select_all_continents)
+        act_none_c = self.continent_menu.addAction("Deseleziona tutti")
+        act_none_c.triggered.connect(self._select_no_continents)
+        self.continent_menu.addSeparator()
+        cont_widget = QWidget()
+        cont_layout = QVBoxLayout(cont_widget)
+        cont_layout.setContentsMargins(5, 5, 5, 5)
+        cont_layout.setSpacing(2)
+        self.continent_checkboxes = {}
+        for code, label in CONTINENT_CHOICES:
+            cb = QCheckBox(f"{code} — {label}")
+            cb.setChecked(True)
+            cb.toggled.connect(
+                lambda checked, c=code:
+                self._on_continent_checkbox_toggled(c, checked))
+            cont_layout.addWidget(cb)
+            self.continent_checkboxes[code] = cb
+        cont_action = QWidgetAction(self.continent_menu)
+        cont_action.setDefaultWidget(cont_widget)
+        self.continent_menu.addAction(cont_action)
+        self.continent_btn.setMenu(self.continent_menu)
+        h.addWidget(self._labeled_field("Spot da", self.continent_btn))
 
         # Target locator (16): analisi della rotta
         self.target_edit = QLineEdit()
@@ -1158,6 +1188,25 @@ class MainWindow(QMainWindow):
 
         # --- Filtri ---
         form = self._settings_page("filtri", "Filtri")
+        cont_box = QWidget()
+        cont_grid = QGridLayout(cont_box)
+        cont_grid.setContentsMargins(0, 0, 0, 0)
+        cont_grid.setHorizontalSpacing(16)
+        cont_grid.setVerticalSpacing(4)
+        self.continent_settings_cbs = {}
+        for idx, (code, label) in enumerate(CONTINENT_CHOICES):
+            cb = QCheckBox(f"{code} — {label}")
+            cb.setChecked(True)
+            cb.setToolTip(
+                "Togli la spunta per escludere gli spot originati da "
+                "questo continente (spotter)")
+            cb.toggled.connect(
+                lambda checked, c=code:
+                self._on_continent_setting_toggled(c, checked))
+            cont_grid.addWidget(cb, idx // 2, idx % 2)
+            self.continent_settings_cbs[code] = cb
+        form.addRow("Continenti spotter:", cont_box)
+
         self.new_spots_cb = QCheckBox("Mostra solo gli spot nuovi")
         self.new_spots_cb.setToolTip(
             "Nasconde gli spot più vecchi del limite indicato qui sotto.")
@@ -1208,11 +1257,12 @@ class MainWindow(QMainWindow):
         form.addRow(hidden_row)
 
         form.addRow(self._settings_hint(
-            "Banda, modo e continente si scelgono nella barra dei filtri "
-            "sopra la mappa; ricerca e filtro \"Da lavorare\" sono sopra "
-            "l'elenco spot. Per nascondere un nominativo: clic destro su uno "
-            "spot oppure pulsante nel pannello Dettaglio. Queste modifiche "
-            "si applicano subito, anche senza premere OK."))
+            "Bande, modi e continenti si scelgono anche nella barra dei "
+            "filtri in alto a destra (menu \"Spot da\" per includere o "
+            "escludere più continenti). Ricerca e filtro \"Da lavorare\" "
+            "sono sopra l'elenco spot. Per nascondere un nominativo: clic "
+            "destro su uno spot oppure pulsante nel pannello Dettaglio. "
+            "Queste modifiche si applicano subito, anche senza premere OK."))
 
         # --- Radio ---
         form = self._settings_page("radio", "Radio (Hamlib)")
@@ -2169,11 +2219,16 @@ class MainWindow(QMainWindow):
             if idx >= 0: self.mode_combo.setCurrentIndex(idx)
             self.current_mode = saved_mode
             
-        saved_continent = settings.value("filters/continent", "", type=str)
-        if saved_continent:
-            idx = self.cont_combo.findData(saved_continent)
-            if idx >= 0: self.cont_combo.setCurrentIndex(idx)
-            self.current_continent = saved_continent
+        saved_conts = settings.value("filters/continents", None)
+        if saved_conts is None:
+            old_continent = settings.value("filters/continent", "", type=str)
+            if old_continent in CONTINENT_CODES:
+                saved_conts = [old_continent]
+            else:
+                saved_conts = list(CONTINENT_CODES)
+        elif isinstance(saved_conts, str):
+            saved_conts = [saved_conts] if saved_conts else []
+        self._apply_continent_selection(saved_conts, apply=False)
             
         saved_locator = settings.value("user/locator", "", type=str)
         if saved_locator:
@@ -2328,7 +2383,6 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self):
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
-        self.cont_combo.currentIndexChanged.connect(self._on_continent_changed)
         self.locator_edit.editingFinished.connect(self._on_locator_changed)
         self.alert_edit.editingFinished.connect(self._on_alerts_changed)
         self.grayline_cb.toggled.connect(self.map.toggle_grayline)
@@ -2832,10 +2886,77 @@ class MainWindow(QMainWindow):
             self._refresh_mode_chips()
         self._apply_filter()
 
-    def _on_continent_changed(self, _index):
-        self.current_continent = self.cont_combo.currentData()
-        QSettings().setValue("filters/continent", self.current_continent or "")
-        self._apply_filter()
+    def _get_selected_continents(self):
+        cbs = getattr(self, "continent_checkboxes", {})
+        if not cbs:
+            return list(CONTINENT_CODES)
+        return [c for c in CONTINENT_CODES if cbs.get(c) is not None
+                and cbs[c].isChecked()]
+
+    def _refresh_continent_button(self):
+        if not hasattr(self, "continent_btn"):
+            return
+        sel = set(getattr(self, "selected_continents",
+                          set(CONTINENT_CODES)))
+        total = len(CONTINENT_CODES)
+        if len(sel) == total:
+            text = "Tutti"
+        elif not sel:
+            text = "Nessuno"
+        elif len(sel) > total // 2:
+            excluded = [c for c in CONTINENT_CODES if c not in sel]
+            text = "Esclusi: " + ", ".join(excluded)
+        else:
+            text = "Solo: " + ", ".join(
+                c for c in CONTINENT_CODES if c in sel)
+        self.continent_btn.setText(text)
+
+    def _apply_continent_selection(self, codes, apply=True):
+        valid = [c for c in CONTINENT_CODES if c in set(codes or ())]
+        self.selected_continents = set(valid)
+        for c, cb in getattr(self, "continent_checkboxes", {}).items():
+            cb.blockSignals(True)
+            cb.setChecked(c in self.selected_continents)
+            cb.blockSignals(False)
+        for c, cb in getattr(self, "continent_settings_cbs", {}).items():
+            cb.blockSignals(True)
+            cb.setChecked(c in self.selected_continents)
+            cb.blockSignals(False)
+        self.current_continent = valid[0] if len(valid) == 1 else None
+        self._refresh_continent_button()
+        QSettings().setValue("filters/continents", valid)
+        QSettings().remove("filters/continent")
+        if apply:
+            self._apply_filter()
+
+    def _select_all_continents(self):
+        self._apply_continent_selection(CONTINENT_CODES, apply=True)
+
+    def _select_no_continents(self):
+        self._apply_continent_selection([], apply=True)
+
+    def _on_continent_checkbox_toggled(self, _code, _checked):
+        self._apply_continent_selection(
+            self._get_selected_continents(), apply=True)
+
+    def _on_continent_setting_toggled(self, code, checked):
+        cb = getattr(self, "continent_checkboxes", {}).get(code)
+        if cb is not None:
+            cb.blockSignals(True)
+            cb.setChecked(checked)
+            cb.blockSignals(False)
+        self._apply_continent_selection(
+            self._get_selected_continents(), apply=True)
+
+    def _spot_continent(self, spot):
+        """Continente dello spotter (con fallback dal nominativo)."""
+        cont = getattr(spot, "spotter_continent", None)
+        if cont:
+            return str(cont).upper()
+        spotter = (getattr(spot, "spotter", "") or "").strip()
+        if spotter and spotter.upper() != "WSJT-X":
+            return continent_for_call(spotter.rstrip("-#"))
+        return None
 
     def _on_locator_changed(self):
         text = self.locator_edit.text().strip().upper()
@@ -4162,12 +4283,16 @@ class MainWindow(QMainWindow):
 
             if self.current_mode:
                 filtered = [s for s in filtered if s.mode_category == self.current_mode]
-            # Il continente qui è quello dello spotter: per SOTA/POTA/WWFF non
-            # ha senso (conta l'attivatore), come per le decodifiche WSJT-X;
-            # il flusso telnet DX Cluster non riporta il continente spotter.
-            if self.current_continent and self.data_source not in (
-                    "sota", "pota", "wwff", "dxcluster"):
-                filtered = [s for s in filtered if s.spotter_continent == self.current_continent]
+            # Continenti dello spotter: selezione multipla (menu "Spot da" o
+            # Impostazioni → Filtri). Per SOTA/POTA/WWFF non si applica
+            # (conta l'attivatore); per il DX Cluster telnet il continente
+            # viene ricavato dal nominativo dello spotter.
+            sel_conts = set(getattr(self, "selected_continents",
+                                    set(CONTINENT_CODES)))
+            if (self.data_source not in ("sota", "pota", "wwff")
+                    and len(sel_conts) < len(CONTINENT_CODES)):
+                filtered = [s for s in filtered
+                            if self._spot_continent(s) in sel_conts]
 
         if (self.data_source == "dxcluster"
                 and QSettings().value(CLUSTER_SET_HIDE_SKIMMER, False,
@@ -4219,9 +4344,18 @@ class MainWindow(QMainWindow):
             if self.current_mode: parts.append(self.current_mode)
         elif self.current_mode:
             parts.append(self.current_mode)
-        if self.data_source not in (
-                "wsjtx", "sota", "pota", "wwff", "dxcluster") and self.current_continent:
-            parts.append(f"spotter {self.current_continent}")
+        if self.data_source not in ("wsjtx", "sota", "pota", "wwff"):
+            sel_c = set(getattr(self, "selected_continents",
+                                set(CONTINENT_CODES)))
+            if len(sel_c) < len(CONTINENT_CODES):
+                if not sel_c:
+                    parts.append("nessun continente")
+                elif len(sel_c) <= len(CONTINENT_CODES) // 2:
+                    parts.append("spotter " + ", ".join(
+                        c for c in CONTINENT_CODES if c in sel_c))
+                else:
+                    parts.append("esclusi " + ", ".join(
+                        c for c in CONTINENT_CODES if c not in sel_c))
         if self.new_spots_cb.isChecked(): parts.append(f"solo nuovi ({self.age_slider.value()}m)")
         if hasattr(self, "search_edit") and self.search_edit.text().strip():
             parts.append(f"ricerca \"{self.search_edit.text().strip()}\"")

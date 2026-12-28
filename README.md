@@ -107,10 +107,13 @@ python3 -m venv .venv
 - **Avvisi sonori e vocali** — suoni distinti per alert, nuovo DXCC e
   "ti sta chiamando" (decodifiche WSJT-X col proprio nominativo), con sintesi
   vocale e notifica di sistema
-- **Filtri** — bande (160 m–23 cm), modo, continente dello spotter, età degli
-  spot, satellite, nominativi in alert, **ricerca testuale** (DX, spotter,
-  paese, commento, banda, modo), **nominativi nascosti** e filtro **Da
-  lavorare** (nuovi DXCC, nuova banda, nuovi nominativi, escludi B4)
+- **Filtri** — bande (160 m–23 cm), modo, **continenti dello spotter**
+  selezionabili ed escludibili singolarmente (menu *Spot da* e *Impostazioni
+  → Filtri*: NA, SA, EU, AS, AF, OC, AN; funziona anche con il DX Cluster
+  telnet tramite il nominativo dello spotter), età degli spot, satellite,
+  nominativi in alert, **ricerca testuale** (DX, spotter, paese, commento,
+  banda, modo), **nominativi nascosti** e filtro **Da lavorare** (nuovi DXCC,
+  nuova banda, nuovi nominativi, escludi B4)
 - **Mappa 2D e Globo 3D** — oltre alla mappa Leaflet (grayline, heatmap,
   legenda bande, distanza e bearing dal proprio locator, rotta a grande
   cerchio verso il target; **clic su un punto** per coordinate, locator

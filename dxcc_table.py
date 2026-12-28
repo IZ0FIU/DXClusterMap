@@ -537,6 +537,43 @@ DXCC_PREFIXES = [
 _DXCC_SORTED = sorted(DXCC_PREFIXES, key=lambda e: -len(e[0]))
 
 
+def continent_from_latlon(lat, lng):
+    """Codice continente (EU, NA, SA, AS, AF, OC, AN) da coordinate.
+
+    Stima approssimativa usata quando la sorgente non fornisce il continente
+    dello spotter (es. DX Cluster telnet): basta per i filtri "Spot da".
+    """
+    try:
+        lat = float(lat)
+        lng = float(lng)
+    except (TypeError, ValueError):
+        return None
+    if lat < -60:
+        return "AN"
+    if 34 <= lat <= 72 and -25 <= lng <= 40:
+        return "EU"
+    # Asia (incluso Medio Oriente e Asia occidentale)
+    if -11 <= lat <= 78 and (lng >= 45 or (12 <= lat <= 42 and 35 <= lng < 45)):
+        return "AS"
+    if -36 <= lat <= 37 and -20 <= lng <= 55:
+        return "AF"
+    if 5 <= lat <= 84 and -170 <= lng <= -50:
+        return "NA"
+    if -56 <= lat <= 13 and -85 <= lng <= -30:
+        return "SA"
+    if -50 <= lat <= 20 and (110 <= lng <= 180 or -180 <= lng <= -140):
+        return "OC"
+    return None
+
+
+def continent_for_call(callsign: str):
+    """Codice continente ricavato dal nominativo tramite la tabella DXCC."""
+    hit = lookup_dxcc(callsign)
+    if not hit:
+        return None
+    return continent_from_latlon(hit[0], hit[1])
+
+
 def lookup_dxcc(callsign: str):
     """Ritorna (lat, lng, country) per un nominativo, o None.
     Cerca il prefisso più lungo che corrisponde all'inizio del nominativo,

@@ -1970,10 +1970,22 @@ try:
     _la_qs.setValue("cluster/hide_skimmer", False)
     w._apply_filter()
     assert len(w._current_filtered_view()) == 2, "filtro skimmer non disattivabile"
-    w.current_continent = "EU"
-    assert len(w._current_filtered_view()) == 2, \
-        "filtro continente non deve nascondere gli spot DX Cluster"
-    w.current_continent = None
+    # Filtro continenti anche per il DX Cluster (continente ricavato dallo
+    # spotter): escludendo NA i due spot (spotter USA) spariscono.
+    assert all(s.spotter_continent == "NA" for s in w.all_spots), \
+        "continente spotter DX Cluster non calcolato"
+    _la_saved_conts = set(w.selected_continents)
+    try:
+        w._apply_continent_selection(
+            [c for c in main.CONTINENT_CODES if c != "NA"], apply=False)
+        assert w._current_filtered_view() == [], \
+            "esclusione continente NA non applicata al DX Cluster"
+        w._apply_continent_selection(
+            [c for c in main.CONTINENT_CODES if c != "EU"], apply=False)
+        assert len(w._current_filtered_view()) == 2, \
+            "esclusione continente EU non deve nascondere spot NA"
+    finally:
+        w._apply_continent_selection(sorted(_la_saved_conts), apply=False)
     w.refresh = lambda: None  # uscendo verso Cluster niente fetch di rete
     w._activate_source("cluster")
     assert w.cluster.state == "disconnected", \
@@ -2105,6 +2117,50 @@ try:
 finally:
     w.data_source = _old_src_ui
     w._refresh_rail_active()
+
+# Filtro continenti multiplo: menu "Spot da" + Impostazioni → Filtri
+assert len(w.continent_checkboxes) == len(main.CONTINENT_CODES) \
+    and len(w.continent_settings_cbs) == len(main.CONTINENT_CODES), \
+    "checkbox continenti mancanti"
+assert set(w.continent_checkboxes) == set(main.CONTINENT_CODES), \
+    "codici continenti errati"
+_c_qs = _QS()
+_c_old_sel = set(w.selected_continents)
+_c_old_qs = _c_qs.value("filters/continents", None)
+_c_old_legacy = _c_qs.value("filters/continent", None)
+try:
+    w.continent_checkboxes["NA"].setChecked(False)
+    w.continent_checkboxes["AS"].setChecked(False)
+    assert w.selected_continents == set(main.CONTINENT_CODES) - {"NA", "AS"}, \
+        "esclusione NA/AS non applicata"
+    assert not w.continent_settings_cbs["NA"].isChecked() \
+        and not w.continent_settings_cbs["AS"].isChecked(), \
+        "checkbox Impostazioni non sincronizzate"
+    assert "NA" in w.continent_btn.text() and "AS" in w.continent_btn.text(), \
+        f"testo pulsante continenti errato: {w.continent_btn.text()}"
+    _stored_c = _c_qs.value("filters/continents", [], type=list) or []
+    assert "NA" not in _stored_c and "AS" not in _stored_c \
+        and "EU" in _stored_c, "continenti esclusi non salvati"
+    w.continent_settings_cbs["NA"].setChecked(True)
+    assert w.continent_checkboxes["NA"].isChecked(), \
+        "checkbox barra filtri non sincronizzata da Impostazioni"
+    assert "NA" in w.selected_continents and "AS" not in w.selected_continents
+    w._select_all_continents()
+    assert w.selected_continents == set(main.CONTINENT_CODES), \
+        "Seleziona tutti continenti non ripristina"
+    w._select_no_continents()
+    assert not w.selected_continents, "Deseleziona tutti continenti fallito"
+finally:
+    w._apply_continent_selection(sorted(_c_old_sel), apply=False)
+    if _c_old_qs is None:
+        _c_qs.remove("filters/continents")
+    else:
+        _c_qs.setValue("filters/continents", _c_old_qs)
+    if _c_old_legacy is None:
+        _c_qs.remove("filters/continent")
+    else:
+        _c_qs.setValue("filters/continent", _c_old_legacy)
+    w._apply_filter()
 assert w.dock_spot.titleBarWidget() is not None, \
     "barra titolo dock Spot non sostituita"
 assert w.spot_list.horizontalHeader().isHidden(), \
