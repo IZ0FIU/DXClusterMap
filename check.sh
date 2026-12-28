@@ -52,7 +52,7 @@ assert w.voice_engine_status.text(), "stato voce vuoto"
 # Impostazioni a schede laterali e menu riorganizzato
 assert set(w.settings_pages) == {
     "stazione", "adif", "avvisi", "filtri", "radio", "cluster",
-    "sorgenti", "aggiornamenti"}, "pagine impostazioni mancanti"
+    "sorgenti", "aggiornamenti", "guida"}, "pagine impostazioni mancanti"
 assert w.settings_stack.count() == len(w.settings_pages), \
     "schede impostazioni non allineate"
 w._show_settings_page("radio")
@@ -336,7 +336,8 @@ _old = _RealSpot(spotter="SPOTTER", dx_call="OLD1X", freq_khz=10130.0,
                  timestamp=_now - _td(minutes=10), source="cluster")
 _new = _RealSpot(spotter="WSJT-X", dx_call="NEW1X", freq_khz=14074.0,
                  mode="FT8", comment="CQ NEW1X JO32",
-                 timestamp=_now - _td(seconds=5), source="wsjtx")
+                 timestamp=_now - _td(seconds=5), source="wsjtx",
+                 wsjtx_message="CQ NEW1X JO32")
 w.all_spots = [_old]
 w._source_switches = [(_now - _td(minutes=1),
                        "— cambio sorgente: Decodifiche WSJT-X —")]
@@ -719,21 +720,134 @@ _listener._peer_port = 54321
 assert _listener.send_reply(_rspot) is True, "invio Reply fallito"
 assert _fake_udp.sent and _fake_udp.sent[0][1] == 54321, \
     "Reply non diretto alla porta effimera di WSJT-X"
+# Paese/entità DXCC anche per le decodifiche WSJT-X (come per il cluster)
+assert _rspot.country == "Netherlands", \
+    f"paese WSJT-X non risolto: {_rspot.country!r}"
+assert _rspot.lat is not None and abs(_rspot.lat - 52.2) < 1.0, \
+    "coordinate da locator WSJT-X errate"
 _cluster_spot = _RealSpot(spotter="S", dx_call="OLD1X", freq_khz=10130.0,
                           mode="CW", comment="",
                           timestamp=_dt.now(_tz.utc), source="cluster")
 assert _listener.send_reply(_cluster_spot) is False, \
     "Reply accettato per spot non WSJT-X"
+
+# Anche i QSO in corso (messaggi diretti) sono decodificati e mostrati:
+# "DESTINATARIO TRASMETTITORE report" -> il nominativo ricevuto è quello
+# di destra (il trasmettitore).
+_qso_decode = bytearray()
+_qso_decode += _struct.pack(">III", 0xADBCCBDA, 3, 2)
+_qso_decode += _qs("WSJT-X")
+_qso_decode += _struct.pack(">B", 1)
+_qso_decode += _struct.pack(">I", 3724500)
+_qso_decode += _struct.pack(">i", -10)
+_qso_decode += _struct.pack(">d", 0.2)
+_qso_decode += _struct.pack(">I", 1200)
+_qso_decode += _qs("~")
+_qso_decode += _qs("W1ABC K1XYZ -10")
+_qso_decode += _struct.pack(">B", 0)
+_qso_decode += _struct.pack(">B", 0)
+_got.clear()
+_listener._parse(bytes(_qso_decode))
+assert len(_got) == 1, "QSO in corso WSJT-X non decodificato"
+assert _got[0].dx_call == "K1XYZ", \
+    f"QSO in corso: atteso il nominativo di destra K1XYZ, got {_got[0].dx_call}"
+assert _got[0].wsjtx_message == "W1ABC K1XYZ -10", \
+    "messaggio QSO in corso errato"
+assert _got[0].country == "United States", \
+    f"paese QSO in corso WSJT-X non risolto: {_got[0].country!r}"
+_qso_spot = _got[0]
 _listener.stop()
 
-assert w.btn_reply is not None, "pulsante Reply mancante"
+assert not hasattr(w, "btn_reply") \
+    and not hasattr(w, "btn_wsjtx_tx") \
+    and not hasattr(w, "btn_wsjtx_halt"), \
+    "tasti Reply/TX espliciti non rimossi (resta solo il doppio clic)"
+# La barra del selettore CQ/QSO compare solo nella sorgente WSJT-X
+_ws_old_src = w.data_source
+try:
+    w.data_source = "wsjtx"
+    w._refresh_wsjtx_controls()
+    assert not w.wsjtx_bar.isHidden(), "barra selettore WSJT-X non mostrata"
+    w.data_source = "cluster"
+    w._refresh_wsjtx_controls()
+    assert w.wsjtx_bar.isHidden(), "barra WSJT-X visibile fuori sorgente"
+finally:
+    w.data_source = _ws_old_src
+    w._refresh_wsjtx_controls()
 assert w.rig_reply_cb is not None, "opzione Reply nelle impostazioni mancante"
+# Selettore WSJT-X: Tutti (CQ + QSO) / Solo CQ-QRZ
+assert w.wsjtx_filter_combo is not None, "selettore CQ/Tutti mancante"
+assert w.wsjtx_filter_combo.findData("all") >= 0 \
+    and w.wsjtx_filter_combo.findData("cq") >= 0, \
+    "voci selettore WSJT-X mancanti"
+assert w._wsjtx_message_is_cq(_rspot), "CQ non riconosciuto"
+assert not w._wsjtx_message_is_cq(_qso_spot), \
+    "QSO in corso scambiato per CQ"
+_sel_qs = _QS()
+_sel_old_val = _sel_qs.value("filters/wsjtx_only_cq", None)
+_sel_old_idx = w.wsjtx_filter_combo.currentIndex()
+_sel_state = {
+    "src": w.data_source, "spots": list(w.all_spots),
+    "hidden": set(w.hidden_calls), "search": w.search_edit.text(),
+    "work": w.work_combo.currentIndex(),
+    "new": w.new_spots_cb.isChecked(),
+}
+try:
+    # Verifica reale del filtro: Tutti mostra CQ + QSO in corso,
+    # Solo CQ mostra soltanto i CQ/QRZ.
+    w.data_source = "wsjtx"
+    w.all_spots = [_rspot, _qso_spot]
+    w.hidden_calls = set()
+    w.search_edit.blockSignals(True); w.search_edit.setText("")
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True); w.work_combo.setCurrentIndex(0)
+    w.work_combo.blockSignals(False)
+    w.new_spots_cb.blockSignals(True); w.new_spots_cb.setChecked(False)
+    w.new_spots_cb.blockSignals(False)
+    w.wsjtx_filter_combo.blockSignals(True)
+    w.wsjtx_filter_combo.setCurrentIndex(
+        w.wsjtx_filter_combo.findData("all"))
+    w.wsjtx_filter_combo.blockSignals(False)
+    assert _rspot in w._current_filtered_view() \
+        and _qso_spot in w._current_filtered_view(), \
+        "Tutti non mostra CQ e QSO in corso"
+    w.wsjtx_filter_combo.setCurrentIndex(
+        w.wsjtx_filter_combo.findData("cq"))
+    assert _sel_qs.value("filters/wsjtx_only_cq", False, type=bool) is True, \
+        "filtro Solo CQ non salvato"
+    _view_cq = w._current_filtered_view()
+    assert _rspot in _view_cq and _qso_spot not in _view_cq, \
+        "Solo CQ non nasconde i QSO in corso"
+    w.wsjtx_filter_combo.setCurrentIndex(
+        w.wsjtx_filter_combo.findData("all"))
+    assert _sel_qs.value("filters/wsjtx_only_cq", True, type=bool) is False, \
+        "filtro Tutti non salvato"
+finally:
+    w.wsjtx_filter_combo.blockSignals(True)
+    w.wsjtx_filter_combo.setCurrentIndex(_sel_old_idx)
+    w.wsjtx_filter_combo.blockSignals(False)
+    w.data_source = _sel_state["src"]
+    w.all_spots = _sel_state["spots"]
+    w.hidden_calls = _sel_state["hidden"]
+    w.search_edit.blockSignals(True)
+    w.search_edit.setText(_sel_state["search"])
+    w.search_edit.blockSignals(False)
+    w.work_combo.blockSignals(True)
+    w.work_combo.setCurrentIndex(_sel_state["work"])
+    w.work_combo.blockSignals(False)
+    w.new_spots_cb.blockSignals(True)
+    w.new_spots_cb.setChecked(_sel_state["new"])
+    w.new_spots_cb.blockSignals(False)
+    if _sel_old_val is None:
+        _sel_qs.remove("filters/wsjtx_only_cq")
+    else:
+        _sel_qs.setValue("filters/wsjtx_only_cq", _sel_old_val)
 _prev_listener = w.wsjtx_listener
 w.wsjtx_listener = _listener
 try:
     assert w._reply_wsjtx(_cluster_spot) is False, \
-        "Reply da dettaglio accettato per spot cluster"
-    assert w._reply_wsjtx(_rspot) is True, "Reply da dettaglio fallito"
+        "Reply accettato per spot cluster"
+    assert w._reply_wsjtx(_rspot) is True, "Reply WSJT-X fallito"
 finally:
     w.wsjtx_listener = _prev_listener
 
@@ -1944,6 +2058,137 @@ finally:
         else:
             _la_qs.setValue(_k, _v)
     w._configure_cluster_client()
+    w._apply_filter()
+
+# ===== Nuova GUI dashboard (stile HamQSO) + globo 3D =====
+import map_view as _mv_ui
+from theme import DARK_QSS as _DARK_QSS
+from PySide6.QtWidgets import QApplication as _QApp
+assert w.topbar is not None and w.topbar.objectName() == "topBar", \
+    "barra superiore mancante"
+assert w.search_edit.parent() is not None, "ricerca non agganciata alla top bar"
+assert w.solar_dashboard is not None, "pannello solare mancante"
+assert w.feed_sub_label is not None and w.live_pill is not None, \
+    "intestazione feed spot mancante"
+assert w.band_pills and len(w.band_pills) == len(_G1_BANDS) + 1, \
+    "pillole banda mancanti"
+assert set(w.mode_chips) == {None, "CW", "PHONE", "DIGITAL"}, \
+    "chip modo mancanti"
+assert w.rail_globe is not None and w.rail_setup is not None, \
+    "rail di navigazione mancante"
+assert w.rail_wsjtx is not None and w.rail_dx is not None \
+    and w.rail_spot is not None and w.rail_xota is not None, \
+    "tasti sorgente della rail mancanti"
+assert "guida" in w.settings_pages and w.guide_edit is not None, \
+    "pagina Guida mancante nelle Impostazioni"
+_gtext = w.guide_edit.toPlainText()
+for _k in ("Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5",
+           "Ctrl+6", "Ctrl+7", "Ctrl+8", "Ctrl+0", "WSJT-X"):
+    assert _k in _gtext, f"scorciatoia {_k} assente dalla Guida"
+# Evidenziazione rail coerente con la sorgente attiva
+_old_src_ui = w.data_source
+try:
+    w.data_source = "cluster"; w._refresh_rail_active()
+    assert w.rail_spot.property("active") is True \
+        and w.rail_dx.property("active") is False, \
+        "Spot non evidenziato per Cluster (Spothole)"
+    w.data_source = "dxcluster"; w._refresh_rail_active()
+    assert w.rail_dx.property("active") is True \
+        and w.rail_spot.property("active") is False, \
+        "DX Cluster non evidenziato per telnet"
+    w.data_source = "wsjtx"; w._refresh_rail_active()
+    assert w.rail_wsjtx.property("active") is True, \
+        "WSJT-X non evidenziato"
+    w.data_source = "wwff"; w._refresh_rail_active()
+    assert w.rail_xota.property("active") is True, \
+        "xOTA non evidenziato per WWFF"
+finally:
+    w.data_source = _old_src_ui
+    w._refresh_rail_active()
+assert w.dock_spot.titleBarWidget() is not None, \
+    "barra titolo dock Spot non sostituita"
+assert w.spot_list.horizontalHeader().isHidden(), \
+    "intestazione tabella non nascosta nella lista a card"
+if w.spot_list.rowCount() > 0:
+    assert w.spot_list.rowHeight(0) >= 80, "card spot troppo bassa"
+assert w.spot_list.isColumnHidden(1) and not w.spot_list.isColumnHidden(0), \
+    "lista a card: colonne dati non nascoste"
+assert "topBar" in _QApp.instance().styleSheet(), \
+    "foglio di stile dashboard non applicato"
+assert "globe3d" in _mv_ui.HTML and "setGlobeMode" in _mv_ui.HTML \
+    and "__applyMapMode" in _mv_ui.HTML and "globeYaw" in _mv_ui.HTML, \
+    "globo 3D non presente nella pagina mappa"
+assert "requestGlobeDraw" in _mv_ui.HTML and "globeRAF" not in _mv_ui.HTML, \
+    "globo 3D non ottimizzato (ridisegno solo su richiesta)"
+assert "vectorBaseLayer" in _mv_ui.HTML and "updateArcs" in _mv_ui.HTML \
+    and "flatLegend" in _mv_ui.HTML and "fitWorld2D" in _mv_ui.HTML \
+    and "lastNewestSpotId" in _mv_ui.HTML and "user-station" in _mv_ui.HTML, \
+    "mappa 2D vettoriale in stile anteprima incompleta"
+assert w.menuBar().cornerWidget(Qt.TopRightCorner) is not None, \
+    "orologio UTC non agganciato all'angolo destro dei menu"
+_ui_clock_x = w.top_utc.mapTo(w, w.top_utc.rect().topLeft()).x()
+assert _ui_clock_x > w.width() * 0.70, \
+    "orologio UTC non all'estrema destra della finestra"
+from PySide6.QtWidgets import QListView as _QLV, QHBoxLayout as _QHBox
+from PySide6.QtWidgets import QToolBar as _QToolBar
+assert w.settings_list.flow() == _QLV.Flow.LeftToRight \
+    and w.settings_list.height() <= 60, \
+    "menu Impostazioni non disposto su un'unica riga"
+assert isinstance(w.filter_bar.layout(), _QHBox) \
+    and isinstance(w.filter_toolbar, _QToolBar) \
+    and w.filter_toolbar.height() <= 60, \
+    "barra filtri non disposta su un'unica riga"
+assert hasattr(w.map, "map_mode_changed") and hasattr(w.map, "spot_clicked"), \
+    "segnali globo 3D mancanti nel ponte mappa"
+_ui_qs = _QS()
+_ui_old_mode = _ui_qs.value("ui/map_mode", None)
+_ui_old_bands = {n: cb.isChecked() for n, cb in w.band_checkboxes.items()}
+_ui_old_mode_idx = w.mode_combo.currentIndex()
+_ui_old_current_mode = w.current_mode
+try:
+    # Toggle vista 2D/3D e persistenza
+    w._on_map_mode_changed("3d")
+    assert _ui_qs.value("ui/map_mode", "", type=str) == "3d", \
+        "modalità mappa 3D non salvata"
+    assert w.rail_globe.property("active") is True, \
+        "icona Globo non attiva in 3D"
+    w._set_map_mode("2d")
+    assert _ui_qs.value("ui/map_mode", "", type=str) == "2d", \
+        "modalità mappa 2D non salvata"
+    w._on_rail_globe()
+    assert w._map_mode == "3d", "rail Globo non attiva il 3D"
+    w._on_rail_globe()
+    assert w._map_mode == "2d", "rail Globo non torna al 2D"
+    # Pillole banda sincronizzate con i filtri
+    w.band_pills["20m"].click()
+    assert w._get_selected_bands() == ["20m"], "pillola banda non filtra"
+    assert w.band_pills["20m"].isChecked() and not w.band_pills["ALL"].isChecked(), \
+        "stato pillole banda errato"
+    w.band_pills["ALL"].click()
+    assert len(w._get_selected_bands()) == len(_G1_BANDS), \
+        "pillola Tutte non ripristina le bande"
+    # Chip modo sincronizzati con mode_combo
+    w.mode_chips["CW"].click()
+    assert w.mode_combo.currentData() == "CW" and w.mode_chips["CW"].isChecked(), \
+        "chip CW non sincronizzato"
+    w.mode_chips[None].click()
+    assert w.mode_combo.currentData() is None and w.mode_chips[None].isChecked(), \
+        "chip Tutti non sincronizzato"
+finally:
+    for _n, _v in _ui_old_bands.items():
+        w.band_checkboxes[_n].blockSignals(True)
+        w.band_checkboxes[_n].setChecked(_v)
+        w.band_checkboxes[_n].blockSignals(False)
+    w._refresh_band_pills()
+    w.mode_combo.blockSignals(True)
+    w.mode_combo.setCurrentIndex(_ui_old_mode_idx)
+    w.mode_combo.blockSignals(False)
+    w.current_mode = _ui_old_current_mode
+    w._refresh_mode_chips()
+    if _ui_old_mode is None:
+        _ui_qs.remove("ui/map_mode")
+    else:
+        _ui_qs.setValue("ui/map_mode", _ui_old_mode)
     w._apply_filter()
 
 print(f"   versione {__version__} — interfaccia OK")

@@ -204,6 +204,20 @@ class WSJTXListener(QObject):
         if self._display_socket is not None:
             self._display_socket.close()
 
+    def _send_control(self, data: bytes) -> bool:
+        """Invia un comando di controllo a WSJT-X (stesso instradamento)."""
+        if self._peer_port:
+            host, port = self._peer_host, self._peer_port
+        elif self._via_bridge and self._bridge_port:
+            host, port = "127.0.0.1", self._bridge_port
+        else:
+            host, port = self._peer_host or "127.0.0.1", self.port
+        if not port:
+            return False
+        written = self._reply_socket.writeDatagram(
+            data, QHostAddress(host), port)
+        return written == len(data)
+
     def send_reply(self, spot, mode_override=None) -> bool:
         """Invia a WSJT-X il Reply per questa decodifica (come doppio clic).
 
@@ -214,16 +228,7 @@ class WSJTXListener(QObject):
         comandata dai controlli di WSJT-X (Enable Tx)."""
         if spot is None or not getattr(spot, "can_reply", False):
             return False
-        data = build_reply_datagram(spot, mode_override)
-        if self._peer_port:
-            host, port = self._peer_host, self._peer_port
-        elif self._via_bridge and self._bridge_port:
-            host, port = "127.0.0.1", self._bridge_port
-        else:
-            host, port = self._peer_host or "127.0.0.1", self.port
-        written = self._reply_socket.writeDatagram(
-            data, QHostAddress(host), port)
-        return written == len(data)
+        return self._send_control(build_reply_datagram(spot, mode_override))
 
     # ---------- ricezione ----------
     def _read_ready(self, sock=None, relay=True, peer_update=True):
@@ -287,7 +292,7 @@ class WSJTXListener(QObject):
         for with_lead in (True, False):
             r.pos = backup_pos
             try:
-                r.string()               # id
+                r.string()               # id del client WSJT-X
                 if with_lead:
                     r.u32()              # campo extra presente nel 3.0.2
                 dial = r.u32()           # dial frequency (Hz)
@@ -371,21 +376,25 @@ class WSJTXListener(QObject):
         if not dx_call:
             return
 
-        # Geolocalizzazione (in ordine di affidabilità):
-        # 1. locator nel testo del messaggio  2. centro dell'entità DXCC
+        # Geolocalizzazione e paese:
+        # - coordinate precise dal locator nel messaggio, se presente;
+        # - altrimenti centro dell'entità DXCC;
+        # - il paese (DXCC) viene sempre ricavato dal nominativo, come per
+        #   gli spot del cluster, così compare anche nella lista WSJT-X.
         lat = lng = None
         country = None
         approx = False
+        hit = lookup_dxcc(dx_call)
+        if hit:
+            country = hit[2]
         if dx_grid:
             try:
                 lat, lng = maidenhead_to_latlon(dx_grid)
             except ValueError:
                 lat = lng = None
-        if lat is None:
-            hit = lookup_dxcc(dx_call)
-            if hit:
-                lat, lng, country = hit
-                approx = True
+        if lat is None and hit:
+            lat, lng = hit[0], hit[1]
+            approx = True
 
         self.decode_count += 1
         comment = f"SNR {snr:+d} — {message[:100]}"

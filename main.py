@@ -10,14 +10,15 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from PySide6.QtCore import QObject, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, QPoint, QSettings, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QIcon, QPalette, QColor, QDesktopServices, QFont, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMenu, QSplitter, QStatusBar, QSystemTrayIcon, QVBoxLayout,
     QWidget, QStackedWidget, QPushButton, QFormLayout, QToolButton, QWidgetAction,
     QSlider, QDialog, QTextEdit, QSpinBox, QDialogButtonBox, QScrollArea, QFrame,
-    QDockWidget, QMessageBox, QFileDialog, QListWidget, QListWidgetItem
+    QDockWidget, QMessageBox, QFileDialog, QListWidget, QListWidgetItem,
+    QGridLayout, QSizePolicy, QToolBar, QListView
 )
 
 from adif_log import (AdifLog, NEW_BAND, NEW_CALL, NEW_COUNTRY, WORKED,
@@ -52,6 +53,7 @@ from cluster_client import (
     get_cluster_config, is_skimmer_spot, normalize_host_port,
 )
 from spot_report_dialog import ReportSpotDialog
+from theme import DARK_QSS
 
 
 class _RigResult(QObject):
@@ -67,6 +69,45 @@ class _PushResult(QObject):
 class _BridgeResult(QObject):
     """Ponte thread→GUI per l'esito dell'installazione del ponte autonomo."""
     done = Signal(object)
+
+
+class _RailButton(QFrame):
+    """Voce della barra laterale con icona sopra ed etichetta sotto."""
+
+    clicked = Signal()
+
+    def __init__(self, icon_text, label, tooltip="", parent=None):
+        super().__init__(parent)
+        self.setObjectName("railItem")
+        self.setFixedSize(60, 52)
+        self.setCursor(Qt.PointingHandCursor)
+        if tooltip:
+            self.setToolTip(tooltip)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 5, 0, 3)
+        lay.setSpacing(0)
+        self._icon = QLabel(icon_text)
+        self._icon.setObjectName("railIcon")
+        self._icon.setAlignment(Qt.AlignCenter)
+        self._label = QLabel(label)
+        self._label.setObjectName("railText")
+        self._label.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self._icon)
+        lay.addWidget(self._label)
+        self.set_active(False)
+
+    def set_active(self, active):
+        self.setProperty("active", bool(active))
+        self.style().unpolish(self)
+        self.style().polish(self)
+        for w in (self._icon, self._label):
+            w.style().unpolish(w)
+            w.style().polish(w)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
 
 
 def _asset_path(name: str) -> str:
@@ -114,6 +155,59 @@ def make_qsy_spot(band: str, mode: str):
         comment="QSY rapido", timestamp=datetime.now(timezone.utc),
         source="qsy")
 
+_GUIDE_HTML = """
+<h2>Guida rapida</h2>
+<h3>Scorciatoie da tastiera</h3>
+<table width="100%" border="1" cellspacing="0" cellpadding="4">
+<tr><th>Combinazione</th><th>Azione</th></tr>
+<tr><td><b>Ctrl+1</b></td><td>Spot — sorgente <b>Cluster (Spothole)</b></td></tr>
+<tr><td><b>Ctrl+2</b></td><td><b>DX Cluster</b> — sorgente telnet diretta</td></tr>
+<tr><td><b>Ctrl+3</b></td><td><b>xOTA</b> — passa a SOTA / POTA / WWFF</td></tr>
+<tr><td><b>Ctrl+4</b></td><td><b>Log ADIF</b> — apre Impostazioni → Log ADIF</td></tr>
+<tr><td><b>Ctrl+5</b></td><td><b>Avvisi</b> — apre Impostazioni → Avvisi</td></tr>
+<tr><td><b>Ctrl+6</b></td><td><b>Propagazione</b> — scheda completa HamQSL</td></tr>
+<tr><td><b>Ctrl+7</b></td><td>Alterna <b>Mappa 2D / Globo 3D</b></td></tr>
+<tr><td><b>Ctrl+8</b></td><td><b>WSJT-X</b> — sorgente decodifiche UDP locali</td></tr>
+<tr><td><b>Ctrl+0</b></td><td><b>Impostazioni</b></td></tr>
+<tr><td><b>Ctrl+F</b></td><td>Modifica i nominativi in <b>Avvisi</b></td></tr>
+<tr><td><b>Ctrl+Shift+F</b></td><td>Cerca nell'elenco spot</td></tr>
+<tr><td><b>F5</b></td><td>Aggiorna subito gli spot</td></tr>
+<tr><td><b>F9</b></td><td>Ricarica il log ADIF</td></tr>
+<tr><td><b>F10</b></td><td>Passaggi satelliti e polar plot</td></tr>
+<tr><td><b>F11</b></td><td>Solo mappa (mostra/nasconde i pannelli laterali)</td></tr>
+<tr><td><b>Esc</b></td><td>Chiude il Dettaglio, torna all'elenco o esce da Solo mappa</td></tr>
+</table>
+
+<h3>Barra laterale sinistra</h3>
+<ul>
+<li><b>Spot</b> — attiva la sorgente <b>Cluster (Spothole)</b> (cluster web). Quando è la sorgente attiva il tasto è evidenziato con bordo e sfondo ciano.</li>
+<li><b>DX Cluster</b> — attiva la sorgente <b>DX Cluster (telnet)</b>: connessione diretta al nodo configurato in <i>Impostazioni → Cluster</i>.</li>
+<li><b>xOTA</b> — apre il menu delle attivazioni: <b>SOTA</b>, <b>POTA</b> e <b>WWFF</b>.</li>
+<li><b>WSJT-X</b> — attiva la sorgente delle decodifiche <b>WSJT-X</b> ricevute via UDP locale (porta predefinita 2237). In questa vista compare il selettore <b>Tutti (CQ + QSO)</b> / <b>Solo CQ / QRZ</b>.</li>
+<li><b>Log</b> — apre <i>Impostazioni → Log ADIF</i> (file ADIF, worked-before B4/NUOVO/BANDA).</li>
+<li><b>Avvisi</b> — apre <i>Impostazioni → Avvisi</i> (suoni, voce, notifiche push).</li>
+<li><b>Propag.</b> — apre la scheda completa della propagazione HF (HamQSL).</li>
+<li><b>Globo</b> — alterna la mappa piana 2D e il globo 3D; si illumina quando il 3D è attivo.</li>
+<li><b>Setup</b> — apre le Impostazioni.</li>
+</ul>
+
+<h3>Funzioni principali</h3>
+<ul>
+<li><b>Sorgenti multiple</b> — Cluster (Spothole), DX Cluster via telnet, WSJT-X, PSK Reporter, SOTA, POTA e WWFF.</li>
+<li><b>Filtri</b> — pillole banda, chip modo (Tutti / CW / Fonia / Digitale), continente, ricerca testuale, <i>Da lavorare</i> (log ADIF), nominativi nascosti, età massima e solo spot nuovi.</li>
+<li><b>Mappa 2D e Globo 3D</b> — clic sulla mappa per coordinate, locator, distanza/azimut e <i>Rotta verso</i>; nel globo 3D trascina per ruotare, usa la rotella per lo zoom e clicca un marker per aprire il dettaglio. La linea di collegamento è una sola: segue lo spot attivo e passa automaticamente al nuovo spot in arrivo.</li>
+<li><b>Dettaglio stazione</b> — cliccando uno spot si apre a destra: nominativo, paese, frequenza, modo, stato log ADIF, spotter, distanza e locator. Da lì puoi sintonizzare la radio, cercare su QRZ, copiare le info, nascondere il nominativo o inviare uno spot manuale.</li>
+<li><b>WSJT-X: rispondere a una decodifica</b> — con la sorgente <b>WSJT-X</b> attiva, fai <b>doppio clic</b> su una decodifica nell'elenco (con l'opzione attiva in <i>Impostazioni → Radio</i>). L'app invia a WSJT-X il comando <i>Reply</i> della decodifica, come il doppio clic nella <i>Band Activity</i>: per un <b>CQ/QRZ</b> WSJT-X imposta DX Call e avvia la chiamata; per altre decodifiche prepara il QSO ma richiede <b>Enable Tx</b> in WSJT-X. Serve <i>Accept UDP requests</i> attivo in WSJT-X (Settings → Reporting).</li>
+<li><b>WSJT-X: CQ e QSO in corso</b> — l'app riceve tutti i messaggi <i>Decode</i> di WSJT-X, non solo i CQ. Nei messaggi diretti del tipo <i>DESTINATARIO TRASMETTITORE report</i> viene usato il nominativo di destra (il trasmettitore, cioè quello effettivamente ricevuto). Il selettore nella barra WSJT-X permette di scegliere <b>Tutti (CQ + QSO)</b> oppure <b>Solo CQ / QRZ</b>.</li>
+<li><b>Invio spot manuale</b> — da menu <i>Cluster → Invia spot…</i>, dal clic destro su uno spot o dal pulsante nel Dettaglio. Richiede conferma esplicita, mostra l'anteprima del comando e non parte mai in automatico dalle decodifiche WSJT-X.</li>
+<li><b>Radio Hamlib</b> — doppio clic su uno spot per sintonizzare la radio; <i>Radio → QSY rapidi</i> per frequenze FT8/FT4/CW preimpostate.</li>
+<li><b>Satelliti</b> — posizione in tempo reale, etichetta, traiettoria e passaggi con polar plot (F10).</li>
+<li><b>Ponte UDP</b> — inoltra i datagrammi WSJT-X ad altri programmi (es. WavelogGate) anche guardando il Cluster.</li>
+<li><b>Impostazioni</b> — Stazione, Log ADIF, Avvisi, Filtri, Radio, Cluster, Sorgenti, Aggiornamenti e questa Guida.</li>
+</ul>
+"""
+
+
 class MainWindow(QMainWindow):
     REFRESH_MS = 60_000
     ALERT_CHECK_MS = 10_000
@@ -125,7 +219,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"DX Cluster Map v{__version__}")
-        self.resize(1400, 850)
+        self.resize(1480, 880)
 
         # --- Stato ---
         self.provider = SpotholeProvider()
@@ -232,6 +326,11 @@ class MainWindow(QMainWindow):
         # --- Mappa ---
         self.map = MapView()
 
+        # La barra filtri crea anche band_checkboxes/mode_combo: costruiamola
+        # prima della lista spot, così le pillole e i chip restano sincroni.
+        self.filter_bar = self._build_filter_bar()
+        self.topbar = self._build_topbar()
+
         # --- Dock: Spot (sinistro) e Dettaglio (destro) ---
         self.dock_spot = QDockWidget("Spot", self)
         self.dock_spot.setObjectName("dockSpot")
@@ -239,6 +338,8 @@ class MainWindow(QMainWindow):
             QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         self.page_list = self._build_list_page()
         self.dock_spot.setWidget(self.page_list)
+        self.dock_spot.setMinimumWidth(440)
+        self._hide_dock_title(self.dock_spot)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.dock_spot)
 
         self.dock_detail = QDockWidget("Dettaglio stazione", self)
@@ -247,19 +348,43 @@ class MainWindow(QMainWindow):
             QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetClosable)
         self.page_detail = self._build_detail_page()
         self.dock_detail.setWidget(self.page_detail)
+        self.dock_detail.setMinimumWidth(330)
+        self._hide_dock_title(self.dock_detail)
         self.addDockWidget(Qt.RightDockWidgetArea, self.dock_detail)
         self.dock_detail.hide()
 
-        # --- Layout principale: banner errori + barra filtri + mappa ---
+        # --- Layout principale: banner errori + mappa ---
         main_widget = QWidget()
         main_layout = QVBoxLayout(main_widget)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
         main_layout.addWidget(self.error_banner)
-        main_layout.addWidget(self._build_filter_bar())
         main_layout.addWidget(self.map, 1)
 
         self.setCentralWidget(main_widget)
+
+        # Barra superiore e barra filtri vivono in due QToolBar a piena
+        # larghezza (sopra rail, elenco, mappa e dettaglio): una sola riga
+        # ciascuna, layout lineare.
+        self.topbar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.top_toolbar = QToolBar(self)
+        self.top_toolbar.setObjectName("topToolbar")
+        self.top_toolbar.setMovable(False)
+        self.top_toolbar.setFloatable(False)
+        self.top_toolbar.setFixedHeight(61)
+        self.top_toolbar.addWidget(self.topbar)
+        self.addToolBar(Qt.TopToolBarArea, self.top_toolbar)
+
+        self.filter_bar.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.filter_toolbar = QToolBar(self)
+        self.filter_toolbar.setObjectName("filterToolbar")
+        self.filter_toolbar.setMovable(False)
+        self.filter_toolbar.setFloatable(False)
+        self.filter_toolbar.setFixedHeight(53)
+        self.filter_toolbar.addWidget(self.filter_bar)
+        self.addToolBarBreak(Qt.TopToolBarArea)
+        self.addToolBar(Qt.TopToolBarArea, self.filter_toolbar)
+
         self._build_menus()
         self.setStatusBar(QStatusBar())
         self._build_statusbar()
@@ -306,54 +431,396 @@ class MainWindow(QMainWindow):
         self.map.loadFinished.connect(self._on_map_loaded)
 
     # ---------- Costruzione UI ----------
-    def _build_list_page(self):
-        """Contenuto del dock Spot: dashboard solare + lista spot."""
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(6, 6, 6, 6)
+    def _hide_dock_title(self, dock):
+        """Nasconde la barra del titolo del dock (l'intestazione è interna)."""
+        bar = QWidget()
+        bar.setFixedHeight(0)
+        dock.setTitleBarWidget(bar)
 
-        self.solar_dashboard = SolarDashboard()
-        layout.addWidget(self.solar_dashboard)
+    def _build_topbar(self):
+        """Barra superiore: logo, ricerca, propagazione, orologio UTC."""
+        bar = QFrame()
+        bar.setObjectName("topBar")
+        bar.setFixedHeight(60)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(14, 0, 16, 0)
+        h.setSpacing(12)
 
-        # Ricerca testuale nell'elenco (DX, spotter, paese, commento, banda, modo)
+        logo = QLabel("◎")
+        logo.setObjectName("brandLogo")
+        logo.setFixedSize(38, 38)
+        logo.setAlignment(Qt.AlignCenter)
+        h.addWidget(logo)
+
+        brand = QVBoxLayout()
+        brand.setContentsMargins(0, 0, 0, 0)
+        brand.setSpacing(1)
+        title = QLabel("DX Cluster Map")
+        title.setObjectName("brandTitle")
+        sub = QLabel("CLUSTER · MAPPA · LOGBOOK")
+        sub.setObjectName("brandSub")
+        brand.addStretch(1)
+        brand.addWidget(title)
+        brand.addWidget(sub)
+        brand.addStretch(1)
+        h.addLayout(brand)
+
+        # Ricerca testuale (stessa API di prima: self.search_edit)
+        search_box = QFrame()
+        search_box.setObjectName("topSearch")
+        search_box.setMinimumWidth(180)
+        search_box.setMaximumWidth(470)
+        search_box.setFixedHeight(36)
+        search_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        sh = QHBoxLayout(search_box)
+        sh.setContentsMargins(10, 0, 8, 0)
+        sh.setSpacing(6)
+        s_icon = QLabel("🔎")
+        s_icon.setObjectName("topSearchIcon")
+        sh.addWidget(s_icon)
         self.search_edit = QLineEdit()
         self.search_edit.setPlaceholderText(
-            "🔎 Cerca DX, spotter, paese, banda, modo…")
+            "Cerca nominativo, frequenza, commento…")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.setToolTip(
             "Filtra elenco e mappa: con più parole devono comparire tutte.\n"
             "Premi Invio per applicare subito.")
-        layout.addWidget(self.search_edit)
+        sh.addWidget(self.search_edit, 1)
+        kbd = QLabel("Ctrl+Shift+F")
+        kbd.setObjectName("topSearchKbd")
+        sh.addWidget(kbd)
+        h.addWidget(search_box, 1)
+        h.addStretch(1)
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(200)
         self._search_timer.timeout.connect(self._apply_filter)
 
+        self.solar_dashboard = SolarDashboard()
+        h.addWidget(self.solar_dashboard)
+
+        gear = QToolButton()
+        gear.setObjectName("gearBtn")
+        gear.setText("⚙")
+        gear.setFixedSize(36, 36)
+        gear.setToolTip("Impostazioni (Stazione, Log, Filtri, Radio, Cluster…)")
+        gear.clicked.connect(self._open_settings)
+        h.addWidget(gear)
+        return bar
+
+    def _build_list_page(self):
+        """Pannello sinistro: rail di navigazione + feed spot a card."""
+        page = QWidget()
+        page.setObjectName("spotPage")
+        outer = QHBoxLayout(page)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # --- rail verticale ---
+        rail = QFrame()
+        rail.setObjectName("spotRail")
+        rail.setFixedWidth(68)
+        rv = QVBoxLayout(rail)
+        rv.setContentsMargins(4, 10, 4, 8)
+        rv.setSpacing(4)
+        rv.setAlignment(Qt.AlignHCenter | Qt.AlignTop)
+        self.rail_spot = _RailButton("◎", "Spot",
+                                     "Sorgente Cluster (Spothole) — Ctrl+1")
+        self.rail_spot.clicked.connect(self._on_rail_spot)
+        rv.addWidget(self.rail_spot)
+        self.rail_dx = _RailButton("▥", "DX Cluster",
+                                   "Sorgente DX Cluster (telnet) — Ctrl+2")
+        self.rail_dx.clicked.connect(self._on_rail_dx)
+        rv.addWidget(self.rail_dx)
+        self.rail_xota = _RailButton("△", "xOTA",
+                                     "Sorgenti SOTA / POTA / WWFF — Ctrl+3")
+        self.rail_xota.clicked.connect(self._on_rail_xota)
+        rv.addWidget(self.rail_xota)
+        self.rail_wsjtx = _RailButton("≋", "WSJT-X",
+                                      "Sorgente decodifiche WSJT-X (UDP) — Ctrl+8")
+        self.rail_wsjtx.clicked.connect(self._on_rail_wsjtx)
+        rv.addWidget(self.rail_wsjtx)
+        self.rail_log = _RailButton("▤", "Log",
+                                    "Log ADIF e worked-before — Ctrl+4")
+        self.rail_log.clicked.connect(lambda: self._open_settings_page("adif"))
+        rv.addWidget(self.rail_log)
+        self.rail_alerts = _RailButton("♢", "Avvisi",
+                                       "Avvisi sonori, voce e push — Ctrl+5")
+        self.rail_alerts.clicked.connect(lambda: self._open_settings_page("avvisi"))
+        rv.addWidget(self.rail_alerts)
+        self.rail_prop = _RailButton("☀", "Propag.",
+                                     "Propagazione HF (HamQSL) — Ctrl+6")
+        self.rail_prop.clicked.connect(self._on_rail_prop)
+        rv.addWidget(self.rail_prop)
+        self.rail_globe = _RailButton("◍", "Globo",
+                                      "Mappa 2D / Globo 3D — Ctrl+7")
+        self.rail_globe.clicked.connect(self._on_rail_globe)
+        rv.addWidget(self.rail_globe)
+        rv.addStretch(1)
+        self.rail_setup = _RailButton("⚙", "Setup",
+                                      "Impostazioni — Ctrl+0")
+        self.rail_setup.clicked.connect(self._open_settings)
+        rv.addWidget(self.rail_setup)
+        outer.addWidget(rail)
+
+        # --- feed spot ---
+        feed = QWidget()
+        feed.setObjectName("feedPanel")
+        v = QVBoxLayout(feed)
+        v.setContentsMargins(14, 12, 12, 8)
+        v.setSpacing(7)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(8)
+        title_box = QVBoxLayout()
+        title_box.setContentsMargins(0, 0, 0, 0)
+        title_box.setSpacing(1)
+        title = QLabel("Spot")
+        title.setObjectName("feedTitle")
+        self.feed_sub_label = QLabel("Live · 0 spot in elenco")
+        self.feed_sub_label.setObjectName("feedSub")
+        self.feed_sub_label.setTextFormat(Qt.RichText)
+        title_box.addWidget(title)
+        title_box.addWidget(self.feed_sub_label)
+        head.addLayout(title_box)
+        head.addStretch(1)
+        self.live_pill = QLabel("● LIVE")
+        self.live_pill.setObjectName("livePill")
+        head.addWidget(self.live_pill, 0, Qt.AlignTop)
+        v.addLayout(head)
+
+        # pillole banda (sincronizzate con band_checkboxes)
+        band_box = QWidget()
+        band_grid = QGridLayout(band_box)
+        band_grid.setContentsMargins(0, 0, 0, 0)
+        band_grid.setHorizontalSpacing(4)
+        band_grid.setVerticalSpacing(4)
+        self.band_pills = {}
+        pill_items = [("ALL", "Tutte")] + [
+            (name, name) for name, _lo, _hi in BANDS]
+        for idx, (val, label) in enumerate(pill_items):
+            btn = QPushButton(label)
+            btn.setObjectName("bandPill")
+            btn.setCheckable(True)
+            btn.setFixedHeight(24)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setToolTip(
+                "Mostra tutte le bande" if val == "ALL"
+                else f"Mostra solo la banda {label}")
+            btn.clicked.connect(
+                lambda _checked=False, band_val=val:
+                self._on_band_pill_clicked(band_val))
+            band_grid.addWidget(btn, idx // 8, idx % 8)
+            self.band_pills[val] = btn
+        for col in range(8):
+            band_grid.setColumnStretch(col, 1)
+        v.addWidget(band_box)
+
+        # chip modo (sincronizzati con mode_combo)
+        chips_row = QHBoxLayout()
+        chips_row.setContentsMargins(0, 0, 0, 0)
+        chips_row.setSpacing(4)
+        self.mode_chips = {}
+        for label, value in (("Tutti", None), ("CW", "CW"),
+                             ("Fonia", "PHONE"), ("Digitale", "DIGITAL")):
+            chip = QPushButton(label)
+            chip.setObjectName("modeChip")
+            chip.setCheckable(True)
+            chip.setCursor(Qt.PointingHandCursor)
+            chip.clicked.connect(
+                lambda _checked=False, mode_val=value:
+                self._on_mode_chip_clicked(mode_val))
+            chips_row.addWidget(chip)
+            self.mode_chips[value] = chip
+        chips_row.addStretch(1)
+        hint = QLabel("Tocca una card per aggiornare il globo")
+        hint.setObjectName("feedHint")
+        chips_row.addWidget(hint)
+        v.addLayout(chips_row)
+
+        # Barra di trasmissione WSJT-X: visibile solo con sorgente WSJT-X.
+        self.wsjtx_bar = QFrame()
+        self.wsjtx_bar.setObjectName("wsjtxBar")
+        wb = QHBoxLayout(self.wsjtx_bar)
+        wb.setContentsMargins(8, 5, 8, 5)
+        wb.setSpacing(6)
+        wlbl = QLabel("WSJT-X")
+        wlbl.setObjectName("wsjtxBarLabel")
+        wb.addWidget(wlbl)
+        self.wsjtx_filter_combo = QComboBox()
+        self.wsjtx_filter_combo.addItem("Tutti (CQ + QSO)", userData="all")
+        self.wsjtx_filter_combo.addItem("Solo CQ / QRZ", userData="cq")
+        self.wsjtx_filter_combo.setToolTip(
+            "Tutti: mostra i CQ e anche i QSO in corso (per i messaggi "
+            "diretti viene usato il nominativo di destra, cioè il "
+            "trasmettitore effettivamente ricevuto).\n"
+            "Solo CQ / QRZ: mostra soltanto le chiamate CQ/QRZ.")
+        self.wsjtx_filter_combo.setMinimumWidth(145)
+        self.wsjtx_filter_combo.currentIndexChanged.connect(
+            self._on_wsjtx_filter_changed)
+        wb.addWidget(self.wsjtx_filter_combo)
+        wb.addStretch(1)
+        hint = QLabel("Doppio clic su una decodifica per rispondere in WSJT-X")
+        hint.setObjectName("feedHint")
+        wb.addWidget(hint)
+        self.wsjtx_bar.setVisible(False)
+        v.addWidget(self.wsjtx_bar)
+
+        # filtro "Da lavorare" + pulizia elenco
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
-        actions.addWidget(QLabel("Da lavorare:"))
+        actions.setSpacing(6)
+        work_lbl = QLabel("Da lavorare")
+        work_lbl.setObjectName("fieldLabel")
+        actions.addWidget(work_lbl)
         self.work_combo = QComboBox()
         for label, value in WORK_FILTERS:
             self.work_combo.addItem(label, userData=value)
-        self.work_combo.setMinimumWidth(130)
+        self.work_combo.setMinimumWidth(120)
         self.work_combo.setToolTip(
             "Filtra gli spot in base al log ADIF:\n"
             "nuovi DXCC, nuova banda, nuovi nominativi oppure escludi i B4.\n"
             "Se il log ADIF non è caricato, il filtro non nasconde nulla.")
         actions.addWidget(self.work_combo)
         actions.addStretch(1)
-        self.btn_clear_spots = QPushButton("🧹 Pulisci elenco")
+        self.btn_clear_spots = QPushButton("🧹 Pulisci")
         self.btn_clear_spots.setToolTip(
             "Svuota l'elenco degli spot ricevuti e la mappa.\n"
             "In modalità WSJT-X l'elenco riparte dalle nuove decodifiche;\n"
             "nel Cluster dal prossimo aggiornamento (60 s).")
         self.btn_clear_spots.clicked.connect(self._clear_spot_list)
         actions.addWidget(self.btn_clear_spots)
-        layout.addLayout(actions)
+        v.addLayout(actions)
 
         self.spot_list = SpotList()
-        layout.addWidget(self.spot_list, 1)
+        v.addWidget(self.spot_list, 1)
+        outer.addWidget(feed, 1)
+
+        self._refresh_band_pills()
+        self._refresh_mode_chips()
         return page
+
+    # ---------- Azioni rail / pillole / chip ----------
+    def _select_source(self, source):
+        """Attiva una sorgente dal menu/rail e aggiorna l'evidenziazione."""
+        idx = self.source_combo.findData(source)
+        if idx < 0:
+            return
+        if self.source_combo.currentIndex() == idx:
+            self._refresh_rail_active()
+            names = {
+                "cluster": "Cluster (Spothole)",
+                "dxcluster": "DX Cluster (telnet)",
+                "wsjtx": "WSJT-X",
+                "sota": "SOTA", "pota": "POTA", "wwff": "WWFF",
+                "pskr": "PSK Reporter",
+            }
+            self.statusBar().showMessage(
+                f"Sorgente già attiva: {names.get(source, source)}", 2500)
+        else:
+            self.source_combo.setCurrentIndex(idx)
+
+    def _refresh_rail_active(self):
+        if not hasattr(self, "rail_spot"):
+            return
+        source = getattr(self, "data_source", "cluster")
+        mapping = {
+            "cluster": self.rail_spot,
+            "dxcluster": self.rail_dx,
+            "wsjtx": self.rail_wsjtx,
+        }
+        xota = source in ("sota", "pota", "wwff")
+        for btn in (self.rail_spot, self.rail_dx, self.rail_xota,
+                    self.rail_wsjtx):
+            btn.set_active(btn is mapping.get(source)
+                           or (btn is self.rail_xota and xota))
+
+    def _on_rail_spot(self):
+        self._select_source("cluster")
+
+    def _on_rail_dx(self):
+        self._select_source("dxcluster")
+
+    def _on_rail_wsjtx(self):
+        self._select_source("wsjtx")
+
+    def _on_rail_xota(self):
+        menu = QMenu(self)
+        cur = self.source_combo.currentData()
+        for code, label in (("sota", "SOTA"), ("pota", "POTA"),
+                            ("wwff", "WWFF")):
+            act = menu.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(cur == code)
+            act.triggered.connect(
+                lambda _checked=False, c=code: self._select_source(c))
+        menu.exec(self.rail_xota.mapToGlobal(
+            QPoint(0, self.rail_xota.height())))
+
+    def _on_rail_xota_cycle(self):
+        order = ["sota", "pota", "wwff"]
+        cur = self.source_combo.currentData()
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else order[0]
+        self._select_source(nxt)
+
+    def _on_rail_prop(self):
+        self.solar_dashboard._open_details()
+
+    def _on_rail_globe(self):
+        mode = "2d" if getattr(self, "_map_mode", "2d") == "3d" else "3d"
+        self._set_map_mode(mode)
+
+    @staticmethod
+    def _wsjtx_message_is_cq(spot):
+        """True se la decodifica WSJT-X è un CQ o QRZ."""
+        msg = (getattr(spot, "wsjtx_message", "") or "").strip().upper()
+        tokens = msg.split()
+        return bool(tokens and tokens[0].rstrip("*").startswith(("CQ", "QRZ")))
+
+    def _on_wsjtx_filter_changed(self, _index):
+        if not hasattr(self, "wsjtx_filter_combo"):
+            return
+        only_cq = self.wsjtx_filter_combo.currentData() == "cq"
+        QSettings().setValue("filters/wsjtx_only_cq", only_cq)
+        self._apply_filter()
+
+    def _on_band_pill_clicked(self, value):
+        if value == "ALL":
+            self._select_all_bands()
+            return
+        for name, cb in self.band_checkboxes.items():
+            cb.blockSignals(True)
+            cb.setChecked(name == value)
+            cb.blockSignals(False)
+        self._on_band_selection_changed()
+
+    def _refresh_band_pills(self):
+        if not hasattr(self, "band_pills"):
+            return
+        selected = self._get_selected_bands()
+        all_on = len(selected) == len(BANDS)
+        for val, btn in self.band_pills.items():
+            btn.blockSignals(True)
+            if val == "ALL":
+                btn.setChecked(all_on)
+            else:
+                btn.setChecked((not all_on) and val in selected)
+            btn.blockSignals(False)
+
+    def _on_mode_chip_clicked(self, value):
+        idx = self.mode_combo.findData(value)
+        if idx >= 0:
+            self.mode_combo.setCurrentIndex(idx)
+
+    def _refresh_mode_chips(self):
+        if not hasattr(self, "mode_chips"):
+            return
+        cur = self.mode_combo.currentData()
+        for val, btn in self.mode_chips.items():
+            btn.blockSignals(True)
+            btn.setChecked(val == cur)
+            btn.blockSignals(False)
 
     def _clear_spot_list(self):
         """Pulisce elenco e mappa: si riparte da zero con le nuove ricezioni."""
@@ -361,6 +828,7 @@ class MainWindow(QMainWindow):
         self._source_switches = []
         self._notified_ids.clear()
         self.current_spot_detail = None
+        self._refresh_wsjtx_controls()
         self._apply_filter()
         self.statusBar().showMessage(
             "Elenco ripulito: in attesa di nuove ricezioni", 4000)
@@ -383,8 +851,8 @@ class MainWindow(QMainWindow):
         bar = QWidget()
         bar.setObjectName("filterBar")
         h = QHBoxLayout(bar)
-        h.setContentsMargins(8, 4, 8, 6)
-        h.setSpacing(8)
+        h.setContentsMargins(12, 3, 12, 4)
+        h.setSpacing(9)
 
         # Sorgente dati (41): Cluster, WSJT-X o PSK Reporter
         self.source_combo = QComboBox()
@@ -395,7 +863,7 @@ class MainWindow(QMainWindow):
         self.source_combo.addItem("SOTA (attivazioni)", userData="sota")
         self.source_combo.addItem("POTA (attivazioni)", userData="pota")
         self.source_combo.addItem("WWFF (attivazioni)", userData="wwff")
-        self.source_combo.setMinimumWidth(170)
+        self.source_combo.setMinimumWidth(165)
         self.source_combo.setToolTip(
             "Cluster: dati Spothole — DX Cluster: telnet diretto al nodo "
             "(configurabile in Impostazioni → Cluster) — WSJT-X: decodifiche "
@@ -441,6 +909,7 @@ class MainWindow(QMainWindow):
         # Menu Satelliti (inizialmente vuoto, si popola dopo il fetch)
         self.sat_btn = QToolButton()
         self.sat_btn.setText("Nessuno")
+        self.sat_btn.setMinimumWidth(100)
         self.sat_btn.setPopupMode(QToolButton.InstantPopup)
         self.sat_btn.setToolTip("Satelliti da mostrare sulla mappa")
         self.sat_menu = QMenu(self.sat_btn)
@@ -453,21 +922,21 @@ class MainWindow(QMainWindow):
         self.mode_combo.addItem("CW", userData="CW")
         self.mode_combo.addItem("Fonia", userData="PHONE")
         self.mode_combo.addItem("Digitale", userData="DIGITAL")
-        self.mode_combo.setMinimumWidth(110)
+        self.mode_combo.setMinimumWidth(86)
         h.addWidget(self._labeled_field("Modi", self.mode_combo))
 
         # Filtro Continente
         self.cont_combo = QComboBox()
         for label, code in CONTINENTS:
             self.cont_combo.addItem(label, userData=code)
-        self.cont_combo.setMinimumWidth(130)
+        self.cont_combo.setMinimumWidth(100)
         h.addWidget(self._labeled_field("Spot da", self.cont_combo))
 
         # Target locator (16): analisi della rotta
         self.target_edit = QLineEdit()
         self.target_edit.setPlaceholderText("es. KM04")
         self.target_edit.setMaxLength(6)
-        self.target_edit.setFixedWidth(110)
+        self.target_edit.setFixedWidth(92)
         self.target_edit.setToolTip("Locator di destinazione per l'analisi della rotta")
         self.target_info = QLabel("")
         self.target_info.setStyleSheet("color: #888; font-size: 11px;")
@@ -476,20 +945,23 @@ class MainWindow(QMainWindow):
         tgt_h = QHBoxLayout(tgt_box)
         tgt_h.setContentsMargins(0, 0, 0, 0)
         tgt_h.setSpacing(6)
+        self.target_info.setMaximumWidth(180)
         tgt_h.addWidget(self.target_edit)
-        tgt_h.addWidget(self.target_info)
+        tgt_h.addWidget(self.target_info, 1)
         h.addWidget(self._labeled_field("Rotta verso", tgt_box))
 
         # Alert
         self.alert_edit = QLineEdit()
-        self.alert_edit.setPlaceholderText("nominativi, separati da virgola")
-        self.alert_edit.setFixedWidth(190)
+        self.alert_edit.setPlaceholderText("nominativi separati da virgola")
+        self.alert_edit.setFixedWidth(175)
         self.alert_edit.setToolTip("Evidenzia ed avvisa per questi nominativi (Ctrl+F)")
         h.addWidget(self._labeled_field("Avvisi", self.alert_edit))
-
         h.addStretch(1)
         self.source_status_label = QLabel("")
-        self.source_status_label.setStyleSheet("color: #888; font-size: 11px;")
+        self.source_status_label.setStyleSheet("color: #7e96b0; font-size: 11px;")
+        self.source_status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.source_status_label.setMaximumWidth(260)
+        self.source_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         h.addWidget(self.source_status_label)
         self._build_settings_dialog()
         return bar
@@ -498,19 +970,29 @@ class MainWindow(QMainWindow):
         """Dialogo ⚙ Impostazioni: sezioni a schede laterali."""
         self.settings_dialog = QDialog(self)
         self.settings_dialog.setWindowTitle("Impostazioni")
-        self.settings_dialog.resize(780, 580)
+        self.settings_dialog.resize(1020, 730)
+        self.settings_dialog.setMinimumWidth(920)
 
         outer = QVBoxLayout(self.settings_dialog)
-        body = QHBoxLayout()
-        outer.addLayout(body, 1)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
+        # Schede in un'unica riga orizzontale in alto (più lineare).
         self.settings_list = QListWidget()
-        self.settings_list.setFixedWidth(170)
-        self.settings_list.setUniformItemSizes(True)
-        body.addWidget(self.settings_list)
+        self.settings_list.setObjectName("settingsTabs")
+        self.settings_list.setFlow(QListView.Flow.LeftToRight)
+        self.settings_list.setWrapping(False)
+        self.settings_list.setUniformItemSizes(False)
+        self.settings_list.setFixedHeight(48)
+        self.settings_list.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.settings_list.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.settings_list.setVerticalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(self.settings_list)
 
         self.settings_stack = QStackedWidget()
-        body.addWidget(self.settings_stack, 1)
+        outer.addWidget(self.settings_stack, 1)
 
         self.settings_pages = {}
         self._settings_page_keys = []
@@ -940,9 +1422,24 @@ class MainWindow(QMainWindow):
             "Il controllo non scarica nulla: apre solo la pagina della "
             "release nel browser. Puoi silenziarlo per una singola versione."))
 
+        # --- Guida ---
+        form = self._settings_page("guida", "Guida")
+        self.guide_edit = QTextEdit()
+        self.guide_edit.setObjectName("guideText")
+        self.guide_edit.setReadOnly(True)
+        self.guide_edit.setMinimumHeight(430)
+        self.guide_edit.setHtml(_GUIDE_HTML)
+        form.addRow(self.guide_edit)
+
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok
             | QDialogButtonBox.StandardButton.Cancel)
+        ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        cancel_btn = btns.button(QDialogButtonBox.StandardButton.Cancel)
+        if ok_btn is not None:
+            ok_btn.setText("Salva")
+        if cancel_btn is not None:
+            cancel_btn.setText("Annulla")
         btns.accepted.connect(self._apply_settings)
         btns.rejected.connect(self._cancel_settings)
         outer.addWidget(btns)
@@ -960,7 +1457,11 @@ class MainWindow(QMainWindow):
         heading = QLabel(title)
         heading.setStyleSheet("font-size: 15px; font-weight: bold;")
         form.addRow(heading)
-        self.settings_list.addItem(QListWidgetItem(title))
+        item = QListWidgetItem(title)
+        fm = self.settings_list.fontMetrics()
+        item.setSizeHint(QSize(fm.horizontalAdvance(title) + 46, 34))
+        item.setTextAlignment(Qt.AlignCenter)
+        self.settings_list.addItem(item)
         self.settings_stack.addWidget(page)
         self.settings_pages[key] = self.settings_stack.count() - 1
         self._settings_page_keys.append(key)
@@ -1014,7 +1515,7 @@ class MainWindow(QMainWindow):
         self.heat_cb = QCheckBox("Heatmap")
         self.heat_cb.setToolTip("Densità di spot per quadrato griglia (26)")
         self.grayline_cb = QCheckBox("Grayline")
-        self.grayline_cb.setChecked(True)
+        self.grayline_cb.setChecked(False)
         for cb in (self.theme_cb, self.legend_cb, self.heat_cb, self.grayline_cb):
             self._add_menu_widget(m_view, cb)
         m_view.addSeparator()
@@ -1132,6 +1633,7 @@ class MainWindow(QMainWindow):
             ("Cluster…", "cluster"),
             ("Sorgenti…", "sorgenti"),
             ("Aggiornamenti…", "aggiornamenti"),
+            ("Guida…", "guida"),
         ]
         for label, key in settings_pages:
             act = QAction(label, self)
@@ -1145,9 +1647,31 @@ class MainWindow(QMainWindow):
 
         # Aiuto
         m_help = mb.addMenu("&Aiuto")
+        act_guide = QAction("📖 Guida rapida", self)
+        act_guide.triggered.connect(lambda: self._open_settings_page("guida"))
+        m_help.addAction(act_guide)
         act_about = QAction("Informazioni", self)
         act_about.triggered.connect(self._show_about)
         m_help.addAction(act_about)
+
+        # Orologio UTC all'estrema destra della riga dei menu (angolo alto
+        # destro della finestra), separato da tutti gli altri comandi.
+        clock_w = QWidget()
+        clock_w.setObjectName("menuClock")
+        clock_w.setFixedHeight(26)
+        ch = QHBoxLayout(clock_w)
+        ch.setContentsMargins(14, 0, 14, 0)
+        ch.setSpacing(6)
+        self.top_utc = QLabel("--:--:--")
+        self.top_utc.setObjectName("topUtc")
+        self.top_utc.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        top_utc_sub = QLabel("UTC")
+        top_utc_sub.setObjectName("topUtcSub")
+        top_utc_sub.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        ch.addWidget(self.top_utc)
+        ch.addWidget(top_utc_sub)
+        self.menu_clock_widget = clock_w   # mantiene vivo il widget PySide6
+        mb.setCornerWidget(clock_w, Qt.TopRightCorner)
 
     def _add_menu_widget(self, menu, widget):
         """Inserisce un widget (checkbox, slider…) dentro un menu."""
@@ -1223,95 +1747,118 @@ class MainWindow(QMainWindow):
 
     def _build_detail_page(self):
         page = QWidget()
+        page.setObjectName("detailPage")
         layout = QVBoxLayout(page)
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(15, 12, 15, 12)
+        layout.setSpacing(8)
 
-        form = QFormLayout()
-        form.setLabelAlignment(Qt.AlignRight)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        header = QLabel("DETTAGLIO STAZIONE")
+        header.setObjectName("detailHeader")
+        head.addWidget(header)
+        head.addStretch(1)
+        close_btn = QToolButton()
+        close_btn.setObjectName("closeDetailBtn")
+        close_btn.setText("✕")
+        close_btn.setToolTip("Chiudi dettaglio")
+        close_btn.clicked.connect(self._back_to_list)
+        head.addWidget(close_btn)
+        layout.addLayout(head)
 
         self.lbl_dx_call = QLabel("—")
-        font = QFont()
-        font.setPointSize(18)
-        font.setBold(True)
-        font.setFamily("Monospace")
-        self.lbl_dx_call.setFont(font)
-        form.addRow("Stazione DX:", self.lbl_dx_call)
+        self.lbl_dx_call.setObjectName("detailCall")
+        layout.addWidget(self.lbl_dx_call)
 
         self.lbl_country = QLabel("—")
-        form.addRow("Nazione:", self.lbl_country)
+        self.lbl_country.setObjectName("detailCountry")
+        layout.addWidget(self.lbl_country)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 4, 0, 0)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(9)
+
+        def metric(caption, widget):
+            box = QWidget()
+            v = QVBoxLayout(box)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(1)
+            cap = QLabel(caption)
+            cap.setObjectName("metricLabel")
+            widget.setObjectName("metricValue")
+            widget.setWordWrap(True)
+            v.addWidget(cap)
+            v.addWidget(widget)
+            return box
 
         self.lbl_freq = QLabel("—")
-        form.addRow("Frequenza:", self.lbl_freq)
-
         self.lbl_mode = QLabel("—")
-        form.addRow("Modo:", self.lbl_mode)
-
         self.lbl_log = QLabel("—")
-        self.lbl_log.setStyleSheet("font-weight: bold;")
-        form.addRow("Log ADIF:", self.lbl_log)
-
         self.lbl_spotter = QLabel("—")
-        form.addRow("Spotter:", self.lbl_spotter)
-
         self.lbl_time = QLabel("—")
-        form.addRow("Ora (UTC):", self.lbl_time)
-
         self.lbl_distance = QLabel("—")
-        self.lbl_distance.setStyleSheet("color: #0a5; font-weight: bold;")
-        form.addRow("Distanza:", self.lbl_distance)
-
         self.lbl_locator = QLabel("—")
-        form.addRow("Locator:", self.lbl_locator)
+        grid.addWidget(metric("FREQUENZA", self.lbl_freq), 0, 0)
+        grid.addWidget(metric("MODO", self.lbl_mode), 0, 1)
+        grid.addWidget(metric("LOG ADIF", self.lbl_log), 1, 0)
+        grid.addWidget(metric("SPOTTER", self.lbl_spotter), 1, 1)
+        grid.addWidget(metric("ORA (UTC)", self.lbl_time), 2, 0)
+        grid.addWidget(metric("DISTANZA", self.lbl_distance), 2, 1)
+        grid.addWidget(metric("LOCATOR", self.lbl_locator), 3, 0)
+        layout.addLayout(grid)
 
+        cap = QLabel("COMMENTO")
+        cap.setObjectName("metricLabel")
+        layout.addSpacing(2)
+        layout.addWidget(cap)
         self.lbl_comment = QLabel("—")
+        self.lbl_comment.setObjectName("detailComment")
         self.lbl_comment.setWordWrap(True)
-        form.addRow("Commento:", self.lbl_comment)
+        layout.addWidget(self.lbl_comment)
+        layout.addSpacing(4)
 
-        layout.addLayout(form)
-        layout.addSpacing(20)
+        self.btn_tune = QPushButton("📻 Sintonizza radio")
+        self.btn_tune.setProperty("primary", True)
+        self.btn_tune.setToolTip(
+            "Sintonizza la radio sulla frequenza di questo spot (Hamlib)\n"
+            "Il doppio clic sulla lista fa la stessa cosa.")
+        self.btn_tune.clicked.connect(self._tune_current_spot)
 
-        self.btn_qrz = QPushButton("Cerca su QRZ.com")
-        self.btn_qrz.setStyleSheet(
-            "padding: 8px; background-color: #ffb02e; color: #111; "
-            "font-weight: bold; border: none; border-radius: 6px;")
+        self.btn_report = QPushButton("📡 Invia spot al cluster…")
+        self.btn_report.setProperty("accent", True)
+        self.btn_report.setToolTip(
+            "Apre il dialogo per inviare uno spot manuale al nodo DX Cluster\n"
+            "(precompilato con questo spot; richiede conferma esplicita).")
+        self.btn_report.clicked.connect(self._report_current_spot)
+
+        self.btn_qrz = QPushButton("🔗 Cerca su QRZ.com")
         self.btn_qrz.clicked.connect(self._open_qrz)
-        layout.addWidget(self.btn_qrz)
 
         # Condivisione spot (23)
         self.btn_copy = QPushButton("📋 Copia info spot")
         self.btn_copy.setToolTip("Copia le informazioni dello spot negli appunti (23)")
         self.btn_copy.clicked.connect(self._copy_spot_info)
-        layout.addWidget(self.btn_copy)
 
         self.btn_hide_call = QPushButton("🚫 Nascondi nominativo")
         self.btn_hide_call.setToolTip(
             "Nasconde questo nominativo da elenco, mappa e avvisi.\n"
             "Si ripristina da Impostazioni → Filtri → Nominativi nascosti.")
         self.btn_hide_call.clicked.connect(self._hide_current_call)
-        layout.addWidget(self.btn_hide_call)
 
-        self.btn_tune = QPushButton("📻 Sintonizza radio")
-        self.btn_tune.setToolTip(
-            "Sintonizza la radio sulla frequenza di questo spot (Hamlib)\n"
-            "Il doppio clic sulla lista fa la stessa cosa.")
-        self.btn_tune.clicked.connect(self._tune_current_spot)
-        layout.addWidget(self.btn_tune)
-
-        self.btn_reply = QPushButton("📨 Rispondi via WSJT-X")
-        self.btn_reply.setToolTip(
-            "Solo per decodifiche WSJT-X: invia a WSJT-X il Reply per questa "
-            "stazione (come doppio clic nella sua finestra).\n"
-            "La trasmissione resta comandata da Enable Tx di WSJT-X.")
-        self.btn_reply.clicked.connect(self._reply_current_spot)
-        layout.addWidget(self.btn_reply)
-
-        self.btn_report = QPushButton("📡 Invia spot al cluster…")
-        self.btn_report.setToolTip(
-            "Apre il dialogo per inviare uno spot manuale al nodo DX Cluster\n"
-            "(precompilato con questo spot; richiede conferma esplicita).")
-        self.btn_report.clicked.connect(self._report_current_spot)
-        layout.addWidget(self.btn_report)
-
+        btns = QGridLayout()
+        btns.setContentsMargins(0, 2, 0, 0)
+        btns.setHorizontalSpacing(7)
+        btns.setVerticalSpacing(7)
+        for b in (self.btn_tune, self.btn_report, self.btn_qrz,
+                  self.btn_copy, self.btn_hide_call):
+            b.setMinimumHeight(32)
+        btns.addWidget(self.btn_tune, 0, 0)
+        btns.addWidget(self.btn_report, 0, 1)
+        btns.addWidget(self.btn_qrz, 1, 0)
+        btns.addWidget(self.btn_copy, 1, 1)
+        btns.addWidget(self.btn_hide_call, 2, 0, 1, 2)
+        layout.addLayout(btns)
         layout.addStretch(1)
         return page
 
@@ -1343,6 +1890,8 @@ class MainWindow(QMainWindow):
         
         QSettings().setValue("filters/bands", selected)
         QSettings().remove("filters/band")
+        if hasattr(self, "band_pills"):
+            self._refresh_band_pills()
         self._apply_filter()
 
     # ---------- Logica Satelliti ----------
@@ -1526,8 +2075,9 @@ class MainWindow(QMainWindow):
     # ---------- Logica Master-Detail ----------
     def _show_spot_details(self, spot):
         self.current_spot_detail = spot
-        if hasattr(self, "btn_reply"):
-            self.btn_reply.setEnabled(getattr(spot, "can_reply", False))
+        if hasattr(self, "spot_list"):
+            self.spot_list.select_spot(spot)
+        self._refresh_wsjtx_controls()
         self.lbl_dx_call.setText(spot.dx_call)
         self.lbl_country.setText(spot.country or "Sconosciuta")
         self.lbl_freq.setText(f"{spot.freq_khz:.1f} kHz ({spot.band})")
@@ -1711,7 +2261,7 @@ class MainWindow(QMainWindow):
         self.ntfy_server_edit.setText(
             settings.value("push/ntfy_server", "https://ntfy.sh", type=str))
 
-        saved_theme = settings.value("ui/dark_theme", False, type=bool)
+        saved_theme = settings.value("ui/dark_theme", True, type=bool)
         self.theme_cb.setChecked(saved_theme)
         self._apply_theme(saved_theme)
 
@@ -1721,6 +2271,13 @@ class MainWindow(QMainWindow):
             self.new_spots_action.blockSignals(True)
             self.new_spots_action.setChecked(saved_new_spots)
             self.new_spots_action.blockSignals(False)
+
+        only_cq = settings.value("filters/wsjtx_only_cq", False, type=bool)
+        if hasattr(self, "wsjtx_filter_combo"):
+            self.wsjtx_filter_combo.blockSignals(True)
+            idx = self.wsjtx_filter_combo.findData("cq" if only_cq else "all")
+            self.wsjtx_filter_combo.setCurrentIndex(max(0, idx))
+            self.wsjtx_filter_combo.blockSignals(False)
 
         saved_minutes = settings.value("filters/new_minutes", 5, type=int)
         self.age_slider.blockSignals(True)
@@ -1763,6 +2320,8 @@ class MainWindow(QMainWindow):
         if idx >= 0: self.source_combo.setCurrentIndex(idx)
         self.data_source = self.source_combo.currentData() or "cluster"
         self._activate_source(self.data_source)
+        self._refresh_band_pills()
+        self._refresh_mode_chips()
 
         # Log ADIF per worked-before (se configurato o trovato automaticamente)
         self._load_adif()
@@ -1793,6 +2352,8 @@ class MainWindow(QMainWindow):
         self.map.point_clicked.connect(self._on_map_point_clicked)
         self.map.target_requested.connect(self._on_map_target_requested)
         self.map.target_cleared.connect(self._on_map_target_cleared)
+        self.map.map_mode_changed.connect(self._on_map_mode_changed)
+        self.map.spot_clicked.connect(self._on_map_spot_clicked)
         self.map.offline_changed.connect(self._on_map_offline_changed)
         self.sound_cb.toggled.connect(self._on_sound_toggled)
         self.voice_cb.toggled.connect(self._on_voice_toggled)
@@ -1806,6 +2367,20 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+F"), self,
                   activated=self._focus_search_edit)
         QShortcut(QKeySequence("F11"), self, activated=self._toggle_full_map)
+
+        # Scorciatoie rail / sorgenti / impostazioni
+        for _key, _slot in (
+            ("Ctrl+1", self._on_rail_spot),
+            ("Ctrl+2", self._on_rail_dx),
+            ("Ctrl+3", self._on_rail_xota_cycle),
+            ("Ctrl+4", lambda: self._open_settings_page("adif")),
+            ("Ctrl+5", lambda: self._open_settings_page("avvisi")),
+            ("Ctrl+6", self._on_rail_prop),
+            ("Ctrl+7", self._on_rail_globe),
+            ("Ctrl+8", self._on_rail_wsjtx),
+            ("Ctrl+0", self._open_settings),
+        ):
+            QShortcut(QKeySequence(_key), self, activated=_slot)
 
     # ---------- Eventi ----------
     def _update_solar(self):
@@ -2034,9 +2609,37 @@ class MainWindow(QMainWindow):
         self.target_edit.blockSignals(False)
         self._on_target_changed()
 
+    def _on_map_spot_clicked(self, spot_id):
+        """Clic su un marker del globo 3D: seleziona lo spot nella lista."""
+        for s in self.all_spots:
+            if s.id == spot_id:
+                self._on_spot_selected(s)
+                return
+
     def _on_map_offline_changed(self, offline):
         self._map_offline = bool(offline)
         self._update_status()
+
+    def _set_map_mode(self, mode):
+        """Imposta la vista mappa (``2d`` Leaflet oppure ``3d`` globo)."""
+        mode = "3d" if mode == "3d" else "2d"
+        self._map_mode = mode
+        if getattr(self, "_map_ready", False):
+            self.map.set_map_mode(mode)
+        QSettings().setValue("ui/map_mode", mode)
+        if hasattr(self, "rail_globe"):
+            self.rail_globe.set_active(mode == "3d")
+
+    def _on_map_mode_changed(self, mode):
+        """La vista è stata cambiata dal pulsante dentro la mappa."""
+        mode = "3d" if mode == "3d" else "2d"
+        self._map_mode = mode
+        QSettings().setValue("ui/map_mode", mode)
+        if hasattr(self, "rail_globe"):
+            self.rail_globe.set_active(mode == "3d")
+        self.statusBar().showMessage(
+            "Globo 3D: trascina per ruotare, rotella per zoom"
+            if mode == "3d" else "Mappa 2D", 3000)
 
     # ---------- Copia info spot (23) ----------
     def _copy_spot_info(self):
@@ -2143,82 +2746,29 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if is_dark:
             palette = QPalette()
-            palette.setColor(QPalette.Window, QColor(53, 53, 53))
-            palette.setColor(QPalette.WindowText, Qt.white)
-            palette.setColor(QPalette.Base, QColor(25, 25, 25))
-            palette.setColor(QPalette.AlternateBase, QColor(53, 53, 53))
-            palette.setColor(QPalette.ToolTipBase, Qt.black)
-            palette.setColor(QPalette.ToolTipText, Qt.white)
-            palette.setColor(QPalette.Text, Qt.white)
-            palette.setColor(QPalette.Button, QColor(53, 53, 53))
-            palette.setColor(QPalette.ButtonText, Qt.white)
-            palette.setColor(QPalette.BrightText, Qt.red)
-            palette.setColor(QPalette.Link, QColor(42, 130, 218))
-            palette.setColor(QPalette.Highlight, QColor(42, 130, 218))
-            palette.setColor(QPalette.HighlightedText, Qt.black)
+            palette.setColor(QPalette.Window, QColor("#07111f"))
+            palette.setColor(QPalette.WindowText, QColor("#e8f3ff"))
+            palette.setColor(QPalette.Base, QColor("#0b1a2b"))
+            palette.setColor(QPalette.AlternateBase, QColor("#0d1d30"))
+            palette.setColor(QPalette.ToolTipBase, QColor("#0c1c2e"))
+            palette.setColor(QPalette.ToolTipText, QColor("#e8f3ff"))
+            palette.setColor(QPalette.Text, QColor("#e8f3ff"))
+            palette.setColor(QPalette.Button, QColor("#10243a"))
+            palette.setColor(QPalette.ButtonText, QColor("#dbeaf8"))
+            palette.setColor(QPalette.BrightText, QColor("#ff647c"))
+            palette.setColor(QPalette.Link, QColor("#35c8ff"))
+            palette.setColor(QPalette.Highlight, QColor("#35c8ff"))
+            palette.setColor(QPalette.HighlightedText, QColor("#041322"))
+            palette.setColor(QPalette.PlaceholderText, QColor("#536b84"))
             app.setPalette(palette)
-            # Tema scuro "dashboard": antracite + accento ambra (9)
-            app.setStyleSheet("""
-                QMainWindow, QDialog, QWidget { color: #e8e8ea; background: #1e1f24; }
-                QLineEdit, QComboBox QAbstractItemView {
-                    background: #26272d; color: #e8e8ea;
-                    border: 1px solid #45474d; border-radius: 6px; padding: 3px 6px;
-                    selection-background-color: #ffb02e; selection-color: #111;
-                }
-                QComboBox { background: #2b2d33; color: #e8e8ea;
-                            border: 1px solid #45474d; border-radius: 6px; padding: 3px 8px; }
-                QComboBox::drop-down { border: none; width: 20px; }
-                QComboBox QAbstractItemView {
-                    background: #26272d; border: 1px solid #45474d;
-                    selection-background-color: #ffb02e; selection-color: #111;
-                }
-                QTableWidget {
-                    background: #26272d; alternate-background-color: #2b2d33;
-                    color: #d6d7db; gridline-color: #2e3036; border: none;
-                }
-                QTableWidget::item:selected { background: rgba(255,176,46,0.20); color: #fff; }
-                QHeaderView::section {
-                    background: #232529; color: #9a9ca3; border: none;
-                    padding: 4px 6px; font-size: 10px; letter-spacing: 0.5px;
-                }
-                QMenu { background: #26272d; color: #e8e8ea; border: 1px solid #45474d; }
-                QMenu::item:selected { background: #ffb02e; color: #111; }
-                QMenu::separator { height: 1px; background: #3a3c42; margin: 3px 6px; }
-                QMenuBar { background: #20222a; color: #c9cace; }
-                QMenuBar::item:selected { background: #33363f; border-radius: 4px; }
-                QStatusBar { background: #191b20; color: #9a9ca3; }
-                QDockWidget { color: #9a9ca3; font-size: 11px; }
-                QDockWidget::title {
-                    background: #2b2d33; padding: 5px 10px;
-                    border-bottom: 1px solid #34363c; text-transform: uppercase;
-                }
-                QToolButton {
-                    background: #2b2d33; color: #e8e8ea; border: 1px solid #45474d;
-                    border-radius: 6px; padding: 4px 10px;
-                }
-                QToolButton:hover { border-color: #ffb02e; }
-                QPushButton {
-                    background: #2b2d33; color: #e8e8ea; border: 1px solid #45474d;
-                    border-radius: 6px; padding: 5px 12px;
-                }
-                QPushButton:hover { border-color: #ffb02e; }
-                QScrollBar:vertical, QScrollBar:horizontal {
-                    background: #232529; width: 10px; height: 10px; border: none;
-                }
-                QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
-                    background: #45474d; border-radius: 5px; min-height: 20px; min-width: 20px;
-                }
-                QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
-                QCheckBox { color: #c9cace; spacing: 6px; }
-                #fieldLabel { color: #8d9099; font-size: 10px; margin-left: 2px; }
-                QToolTip { background: #26272d; color: #eee; border: 1px solid #45474d; }
-                #filterBar { background: #232529; border-bottom: 1px solid #34363c; }
-            """)
+            app.setStyleSheet(DARK_QSS)
         else:
             app.setPalette(app.style().standardPalette())
             app.setStyleSheet("")
         if hasattr(self, 'map'):
             self.map.set_theme(is_dark)
+        if hasattr(self, 'spot_list'):
+            self.spot_list.viewport().update()
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -2267,6 +2817,8 @@ class MainWindow(QMainWindow):
         self.map.set_distance_unit(self.distance_unit)
         self.map.toggle_legend(self.legend_cb.isChecked())
         self.map.toggle_heat(self.heat_cb.isChecked())
+        saved_mode = QSettings().value("ui/map_mode", "2d", type=str)
+        self._set_map_mode("3d" if saved_mode == "3d" else "2d")
         # I satelliti scaricati PRIMA del caricamento della pagina andavano
         # persi (la chiamata JS finiva su una pagina non pronta): ripetiamola.
         if self.all_tles:
@@ -2276,6 +2828,8 @@ class MainWindow(QMainWindow):
     def _on_mode_changed(self, _index):
         self.current_mode = self.mode_combo.currentData()
         QSettings().setValue("filters/mode", self.current_mode or "")
+        if hasattr(self, "mode_chips"):
+            self._refresh_mode_chips()
         self._apply_filter()
 
     def _on_continent_changed(self, _index):
@@ -2657,11 +3211,12 @@ class MainWindow(QMainWindow):
         if QSettings().value("rig/reply_wsjtx", True, type=bool):
             self._reply_wsjtx(spot, quiet=True)
 
-    def _reply_current_spot(self):
-        if self.current_spot_detail is None:
-            self.statusBar().showMessage("Seleziona prima uno spot", 3000)
+    def _refresh_wsjtx_controls(self):
+        """Mostra la barra con il filtro CQ/QSO solo nella sorgente WSJT-X."""
+        if not hasattr(self, "wsjtx_bar"):
             return
-        self._reply_wsjtx(self.current_spot_detail)
+        self.wsjtx_bar.setVisible(
+            getattr(self, "data_source", "") == "wsjtx")
 
     def _reply_wsjtx(self, spot, quiet=False):
         """Invia a WSJT-X il Reply per una sua decodifica (doppio clic lì)."""
@@ -2679,9 +3234,15 @@ class MainWindow(QMainWindow):
             return False
         ok = listener.send_reply(spot)
         if ok:
-            self.statusBar().showMessage(
-                f"📨 Reply WSJT-X → {spot.dx_call} "
-                f"({spot.freq_khz:.1f} kHz, {spot.mode})", 6000)
+            msg = (spot.wsjtx_message or "").strip().upper()
+            is_cq = msg.startswith("CQ ") or msg.startswith("QRZ ")
+            if is_cq:
+                text = (f"📡 Chiamata WSJT-X avviata → {spot.dx_call} "
+                        f"({spot.freq_khz:.1f} kHz, {spot.mode})")
+            else:
+                text = (f"📨 {spot.dx_call} caricato in WSJT-X — premi "
+                        "Enable Tx in WSJT-X per trasmettere")
+            self.statusBar().showMessage(text, 7000)
             log.info("Reply WSJT-X inviato a %s", spot.dx_call)
         elif not quiet:
             self.statusBar().showMessage("Invio Reply a WSJT-X fallito", 5000)
@@ -3031,6 +3592,8 @@ class MainWindow(QMainWindow):
                 f"— cambio sorgente: {labels.get(source, source)} —"))
             self._source_switches = self._source_switches[-5:]
         self.data_source = source
+        self._refresh_rail_active()
+        self._refresh_wsjtx_controls()
         self.source_status_label.setStyleSheet("color: #888; font-size: 11px;")
         # Ferma il timer della sorgente precedente
         if hasattr(self, "timer"):
@@ -3587,6 +4150,10 @@ class MainWindow(QMainWindow):
             # (quella della radio) e non hanno il continente dello spotter.
             # Con i filtri del cluster restavano tutte nascoste.
             filtered = list(filtered)
+            if (hasattr(self, "wsjtx_filter_combo")
+                    and self.wsjtx_filter_combo.currentData() == "cq"):
+                filtered = [s for s in filtered
+                            if self._wsjtx_message_is_cq(s)]
         else:
             selected_bands = self._get_selected_bands()
 
@@ -3644,6 +4211,9 @@ class MainWindow(QMainWindow):
         parts = [band_str]
         if self.data_source == "wsjtx":
             parts = ["decodifiche WSJT-X"]
+            if (hasattr(self, "wsjtx_filter_combo")
+                    and self.wsjtx_filter_combo.currentData() == "cq"):
+                parts.append("solo CQ/QRZ")
         elif self.data_source in ("sota", "pota", "wwff"):
             parts = [f"attivazioni {self._source_label(self.data_source)}"]
             if self.current_mode: parts.append(self.current_mode)
@@ -3670,8 +4240,14 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(
             f"{len(filtered)} spot ({with_coords} sulla mappa) — {label} — aggiornato {age}"
         )
-        # Orologio UTC (0): sempre visibile nella barra di stato
-        self.status_utc.setText(f"{datetime.now(timezone.utc):%H:%M} UTC")
+        # Orologio UTC: barra di stato e barra superiore
+        now = datetime.now(timezone.utc)
+        self.status_utc.setText(f"{now:%H:%M} UTC")
+        if hasattr(self, "top_utc"):
+            self.top_utc.setText(f"{now:%H:%M:%S}")
+        if hasattr(self, "feed_sub_label"):
+            self.feed_sub_label.setText(
+                f"<b>Live</b> · {len(filtered)} spot in elenco")
 
 def main():
     signal.signal(signal.SIGINT, signal.SIG_DFL)

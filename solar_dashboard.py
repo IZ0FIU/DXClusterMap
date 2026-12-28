@@ -47,45 +47,40 @@ class SolarDashboard(QWidget):
         self.setToolTip("Condizioni e indici di propagazione N0NBH — hamqsl.com\n"
                         "Clicca per la scheda completa")
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(2, 2, 2, 4)
-        outer.setSpacing(1)
+        self.setObjectName("solarWidget")
+        self.setMinimumHeight(36)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(11, 3, 11, 3)
+        outer.setSpacing(10)
 
-        # Intestazione: titolo + ora dell'ultimo aggiornamento
-        head = QHBoxLayout()
-        head.setContentsMargins(2, 0, 2, 0)
-        title = QLabel("Propagazione")
-        title.setStyleSheet("color: #8d9099; font-size: 10px; font-weight: bold;")
-        self.updated_label = QLabel("")
-        self.updated_label.setStyleSheet("color: #8d9099; font-size: 10px;")
-        head.addWidget(title)
-        head.addStretch(1)
-        head.addWidget(self.updated_label)
-        outer.addLayout(head)
+        # Riga compatta per la barra superiore: ☀ SFI 152 · A 5 · K 2 · SSN 26
+        title = QLabel("☀ Propagazione")
+        title.setObjectName("solarTitle")
+        outer.addWidget(title)
 
-        # Indici principali, in colonne che si allargano con il dock
-        grid = QGridLayout()
-        grid.setContentsMargins(0, 1, 0, 1)
-        grid.setHorizontalSpacing(4)
-        grid.setVerticalSpacing(0)
-        for col, (key, attr) in enumerate(self.METRICS):
+        self._value_labels = {}
+        self._metric_labels = {}
+        for key, attr in self.METRICS:
+            box = QWidget()
+            h = QHBoxLayout(box)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(4)
             key_label = QLabel(key)
-            key_label.setAlignment(Qt.AlignCenter)
-            key_label.setStyleSheet("color: #8d9099; font-size: 10px;")
+            key_label.setAlignment(Qt.AlignVCenter)
             value_label = QLabel("–")
-            value_label.setAlignment(Qt.AlignCenter)
-            value_label.setStyleSheet("font-size: 16px; font-weight: bold;")
-            grid.addWidget(key_label, 0, col)
-            grid.addWidget(value_label, 1, col)
-            grid.setColumnStretch(col, 1)
+            value_label.setObjectName("solarVal")
+            value_label.setAlignment(Qt.AlignVCenter)
+            h.addWidget(key_label)
+            h.addWidget(value_label)
+            outer.addWidget(box)
             self._value_labels[attr] = value_label
-        outer.addLayout(grid)
+            self._metric_labels[attr] = key_label
 
-        # Riga secondaria: raggi X, vento solare, campo geomagnetico
+        self.updated_label = QLabel("")
+        self.updated_label.hide()
+        outer.addWidget(self.updated_label)
         self.detail_label = QLabel("In attesa dei dati…")
-        self.detail_label.setStyleSheet("color: #8d9099; font-size: 10px;")
-        self.detail_label.setAlignment(Qt.AlignCenter)
-        self.detail_label.setWordWrap(True)
+        self.detail_label.hide()
         outer.addWidget(self.detail_label)
 
     # ---------- Aggiornamento dati ----------
@@ -124,6 +119,13 @@ class SolarDashboard(QWidget):
         if data.geomag_field:
             parts.append(f"Geo {data.geomag_field}")
         self.detail_label.setText("  ·  ".join(parts))
+        tip = "Condizioni e indici di propagazione N0NBH — hamqsl.com\n"
+        if parts:
+            tip += "  ·  ".join(parts) + "\n"
+        if self.updated_label.text():
+            tip += self.updated_label.text() + "\n"
+        tip += "Clicca per la scheda completa"
+        self.setToolTip(tip)
 
         if self._dialog is not None:
             self._dialog.set_data(data)

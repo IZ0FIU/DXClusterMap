@@ -12,6 +12,8 @@ export QT_LOGGING_RULES="${QT_LOGGING_RULES:-qt.qpa.wayland.textinput=false}"
 # Piper (voce neurale) non ha wheel per Python 3.15: se esiste l'ambiente
 # Python 3.12 del progetto, usa quello (include la voce Serena).
 if [ -x ".venv312/bin/python" ]; then
+    _ver=$(".venv312/bin/python" -c "import version; print(version.__version__)" 2>/dev/null || echo "?")
+    echo "→ Avvio DX Cluster Map v$_ver da $(pwd)"
     exec ".venv312/bin/python" main.py "$@"
 fi
 
@@ -30,4 +32,6 @@ if [ ! -f "$STAMP" ] || [ "$REQ" -nt "$STAMP" ]; then
 fi
 
 # 3) Lancia l'app usando esplicitamente il Python del venv
+_ver=$("$VENV/bin/python" -c "import version; print(version.__version__)" 2>/dev/null || echo "?")
+echo "→ Avvio DX Cluster Map v$_ver da $(pwd)"
 exec "$VENV/bin/python" main.py "$@"

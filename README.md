@@ -9,7 +9,7 @@ worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi sonori/vocali.
 [![Piattaforme](https://img.shields.io/badge/Windows%20%7C%20Linux-3a3c42)](#download)
 [![Licenza](https://img.shields.io/badge/licenza-MIT-8d9099)](#licenza)
 
-![DX Cluster Map — schermata principale](docs/screenshot.png)
+![DX Cluster Map — schermata principale con globo 3D](docs/screenshot.png)
 
 ## Download
 
@@ -111,17 +111,31 @@ python3 -m venv .venv
   spot, satellite, nominativi in alert, **ricerca testuale** (DX, spotter,
   paese, commento, banda, modo), **nominativi nascosti** e filtro **Da
   lavorare** (nuovi DXCC, nuova banda, nuovi nominativi, escludi B4)
-- **Mappa** — grayline, heatmap, legenda bande, distanza e bearing dal proprio
-  locator, rotta a grande cerchio verso il target; **clic su un punto** per
-  coordinate, locator Maidenhead, distanza/azimut e **Rotta verso**. Leaflet
-  e i plugin sono inclusi nel pacchetto (nessuna CDN): se i tasselli non si
-  caricano, compare il fallback vettoriale locale con i confini **Natural
-  Earth**
-- **Interfaccia** — tema scuro/chiaro, dock spostabili, orologio UTC nella
-  barra di stato, icona nel system tray
-- **Impostazioni a schede** — un unico dialogo con sezioni *Stazione*, *Log
-  ADIF*, *Avvisi*, *Filtri*, *Radio*, *Cluster*, *Sorgenti* e
-  *Aggiornamenti*; il menu omonimo apre direttamente la sezione scelta
+- **Mappa 2D e Globo 3D** — oltre alla mappa Leaflet (grayline, heatmap,
+  legenda bande, distanza e bearing dal proprio locator, rotta a grande
+  cerchio verso il target; **clic su un punto** per coordinate, locator
+  Maidenhead, distanza/azimut e **Rotta verso**) c'è un **globo 3D**
+  interattivo con i marker degli spot colorati per banda, gli archi di
+  collegamento dalla propria stazione e il trascinamento/zoom con mouse o
+  rotella. Si sceglie con il pulsante **Mappa 2D / Globo 3D** in alto a destra
+  sulla mappa (o dall'icona *Globo* nella barra laterale); la scelta viene
+  ricordata. Il globo usa i confini Natural Earth già inclusi nel pacchetto,
+  quindi funziona anche senza CDN né connessione. Se i tasselli della mappa 2D
+  non si caricano, compare il fallback vettoriale locale
+- **Interfaccia** — dashboard scura blu notte/ciano con barra superiore
+  (ricerca, propagazione HF, orologio UTC in alto a destra), barra laterale
+  di navigazione con scorciatoie alle sorgenti (**Spot** = Spothole,
+  **DX Cluster** = telnet, **xOTA** = menu SOTA/POTA/WWFF, **WSJT-X** =
+  decodifiche UDP) e ai pannelli (Log, Avvisi, Propagazione, Globo, Setup);
+  il tasto della sorgente attiva resta evidenziato con bordo e sfondo ciano.
+  Elenco spot a card con pillole banda e chip modo, pannello dettaglio
+  laterale; restano disponibili tutte le sezioni delle Impostazioni, i menu,
+  i dock spostabili, l'icona nel system tray e il tema scuro/chiaro (scuro
+  predefinito)
+- **Impostazioni a schede** — un unico dialogo con sezioni in una riga in
+  alto: *Stazione*, *Log ADIF*, *Avvisi*, *Filtri*, *Radio*, *Cluster*,
+  *Sorgenti*, *Aggiornamenti* e **Guida** (scorciatoie, barra laterale e
+  funzioni principali); il menu omonimo apre direttamente la sezione scelta
 
 ## Passaggi satelliti
 
@@ -178,6 +192,13 @@ stesse informazioni del punto restano nella barra di stato. Chiudendo il popup
 con la **X** (o cliccando un altro punto) la rotta blu e il target vengono
 rimossi; una rotta impostata a mano dal campo **Rotta verso** resta invece
 indipendente dal popup.
+
+Nel **globo 3D** puoi trascinare per ruotare la Terra, usare la rotella per lo
+zoom e cliccare un marker per aprire il dettaglio dello spot; gli archi colorati
+collegano la tua stazione agli spot più recenti, mentre quello arancio evidenzia
+lo spot selezionato o la rotta impostata. Il pulsante **Mappa 2D / Globo 3D**
+in alto a destra (o l'icona *Globo* nella barra laterale) cambia vista al volo
+mantenendo filtro e spot correnti.
 
 ## Avvisi sonori e vocali
 
@@ -280,11 +301,13 @@ può sintonizzare la radio:
   radio** nel pannello Dettaglio;
 - **QSY rapidi** dal menu **Radio → QSY rapidi**: frequenze FT8/FT4/CW
   preimpostate per banda, comprese 4 m, 2 m e 70 cm, con un clic;
-- in modalità WSJT-X il doppio clic su una decodifica invia anche il
-  **Reply** a WSJT-X (come doppio clic nella sua finestra Band Activity:
-  imposta il bersaglio della QSO), se l'opzione è attiva in
-  *Impostazioni → Radio*; disponibile anche il pulsante
-  **📨 Rispondi via WSJT-X** nel Dettaglio. In WSJT-X va attivata
+- in modalità WSJT-X il **doppio clic** su una decodifica invia a WSJT-X il
+  **Reply** (come doppio clic nella sua finestra Band Activity), se
+  l'opzione è attiva in *Impostazioni → Radio*. Nella vista WSJT-X compare
+  la barra con il selettore **Tutti (CQ + QSO)** / **Solo CQ / QRZ** per
+  mostrare anche i collegamenti in corso: per i messaggi diretti
+  *DESTINATARIO TRASMETTITORE report* viene usato il nominativo di destra
+  (il trasmettitore effettivamente ricevuto). In WSJT-X va attivata
   *Settings → Reporting → Accept UDP requests*;
 - in *Impostazioni → Radio* si impostano server e porta (`127.0.0.1:4532` di
   default), si abilita la funzione e si può scegliere se inviare **solo la
@@ -328,6 +351,15 @@ per questa versione”.
 
 | Tasto | Azione |
 |---|---|
+| `Ctrl+1` | Sorgente **Spot / Cluster (Spothole)** |
+| `Ctrl+2` | Sorgente **DX Cluster (telnet)** |
+| `Ctrl+3` | Sorgente **xOTA** (SOTA → POTA → WWFF) |
+| `Ctrl+4` | Apre *Impostazioni → Log ADIF* |
+| `Ctrl+5` | Apre *Impostazioni → Avvisi* |
+| `Ctrl+6` | Apre la scheda **Propagazione** |
+| `Ctrl+7` | Alterna **Mappa 2D / Globo 3D** |
+| `Ctrl+8` | Sorgente **WSJT-X** |
+| `Ctrl+0` | Apre le **Impostazioni** |
 | `F5` | Aggiorna gli spot |
 | `F9` | Ricarica il log ADIF |
 | `F10` | Passaggi satelliti e polar plot |
@@ -335,6 +367,10 @@ per questa versione”.
 | `Esc` | Torna alla lista / esci da tutto schermo |
 | `Ctrl+F` | Vai al campo Avvisi |
 | `Ctrl+Shift+F` | Vai al campo di ricerca dell'elenco |
+
+La stessa tabella, con la spiegazione dei tasti della barra laterale e delle
+funzioni principali, è disponibile nell'app in **Impostazioni → Guida** (o
+**Aiuto → Guida rapida**).
 
 ## Primo avvio
 
