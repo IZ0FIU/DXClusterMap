@@ -1607,7 +1607,8 @@ def _la_wait(cond, timeout=5.0):
 _la_qs = _QS()
 _la_keys = ("source/data_source", "user/callsign", "user/pskr_receiver",
             "cluster/host", "cluster/port", "cluster/callsign",
-            "cluster/password", "cluster/send_enabled", "cluster/hide_skimmer")
+            "cluster/password", "cluster/send_enabled", "cluster/hide_skimmer",
+            "filters/continents", "filters/continent")
 _la_prev_qs = {k: _la_qs.value(k) for k in _la_keys}
 _la_prev = {
     "all_spots": list(w.all_spots), "src": w.data_source,
@@ -1617,6 +1618,7 @@ _la_prev = {
     "hidden": set(w.hidden_calls), "new_spots": w.new_spots_cb.isChecked(),
     "refresh": w.refresh, "switches": list(w._source_switches),
     "src_idx": w.source_combo.currentIndex(),
+    "continents": set(w.selected_continents),
 }
 _la_servers = []
 _la_clients = []
@@ -1628,6 +1630,7 @@ try:
         _cb.blockSignals(False)
     w.current_mode = None
     w.current_continent = None
+    w._apply_continent_selection(list(main.CONTINENT_CODES), apply=False)
     w.hidden_calls = set()
     w.search_edit.blockSignals(True)
     w.search_edit.setText("")
@@ -2064,6 +2067,8 @@ finally:
         w.band_checkboxes[_n].blockSignals(True)
         w.band_checkboxes[_n].setChecked(_v)
         w.band_checkboxes[_n].blockSignals(False)
+    w._apply_continent_selection(
+        sorted(_la_prev["continents"]), apply=False)
     for _k, _v in _la_prev_qs.items():
         if _v is None:
             _la_qs.remove(_k)
