@@ -7,6 +7,7 @@ worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi sonori/vocali.
 
 [![Release](https://img.shields.io/github/v/release/IZ0FIU/dxcluster-map?color=ffb02e&label=versione)](https://github.com/IZ0FIU/dxcluster-map/releases/latest)
 [![Piattaforme](https://img.shields.io/badge/Windows%20%7C%20Linux-3a3c42)](#download)
+[![COPR](https://img.shields.io/badge/Fedora%20COPR-onimatsu%2Fdxcluster--map-51a2da)](https://copr.fedorainfracloud.org/coprs/onimatsu/dxcluster-map/)
 [![Licenza](https://img.shields.io/badge/licenza-MIT-8d9099)](#licenza)
 
 ![DX Cluster Map — schermata principale con globo 3D](docs/screenshot.png)
