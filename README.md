@@ -5,7 +5,7 @@ Mappa interattiva degli spot radioamatoriali per desktop: sorgenti multiple
 Reporter, SOTA/POTA/WWFF), satelliti in tempo reale, previsione dei passaggi,
 worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi sonori/vocali.
 
-[![Release](https://img.shields.io/github/v/release/IZ0FIU/dxcluster-map?color=ffb02e&label=versione)](https://github.com/IZ0FIU/dxcluster-map/releases/latest)
+[![Release](https://img.shields.io/github/v/release/IZ0FIU/DXClusterMap?color=ffb02e&label=versione)](https://github.com/IZ0FIU/DXClusterMap/releases/latest)
 [![Piattaforme](https://img.shields.io/badge/Windows%20%7C%20Linux-3a3c42)](#download)
 [![COPR](https://img.shields.io/badge/Fedora%20COPR-onimatsu%2Fdxcluster--map-51a2da)](https://copr.fedorainfracloud.org/coprs/onimatsu/dxcluster-map/)
 [![Licenza](https://img.shields.io/badge/licenza-MIT-8d9099)](#licenza)
@@ -14,7 +14,7 @@ worked-before dal log ADIF, propagazione HF (HamQSL) e avvisi sonori/vocali.
 
 ## Download
 
-Dalla pagina [Releases](https://github.com/IZ0FIU/dxcluster-map/releases/latest):
+Dalla pagina [Releases](https://github.com/IZ0FIU/DXClusterMap/releases/latest):
 
 | Piattaforma | File | Avvio |
 |---|---|---|

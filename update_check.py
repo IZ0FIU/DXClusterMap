@@ -15,8 +15,8 @@ from PySide6.QtCore import QObject, Signal
 
 log = logging.getLogger(__name__)
 
-API_URL = "https://api.github.com/repos/IZ0FIU/dxcluster-map/releases/latest"
-RELEASES_URL = "https://github.com/IZ0FIU/dxcluster-map/releases/latest"
+API_URL = "https://api.github.com/repos/IZ0FIU/DXClusterMap/releases/latest"
+RELEASES_URL = "https://github.com/IZ0FIU/DXClusterMap/releases/latest"
 
 
 def parse_version(text: str) -> tuple:

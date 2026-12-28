@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Interactive map of amateur radio spots
 
 License:        MIT
-URL:            https://github.com/IZ0FIU/dxcluster-map
+URL:            https://github.com/IZ0FIU/DXClusterMap
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 BuildArch:      noarch

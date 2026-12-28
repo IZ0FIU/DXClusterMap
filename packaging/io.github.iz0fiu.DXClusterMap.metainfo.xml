@@ -29,17 +29,17 @@
 
   <launchable type="desktop-id">io.github.iz0fiu.DXClusterMap.desktop</launchable>
 
-  <url type="homepage">https://github.com/IZ0FIU/dxcluster-map</url>
-  <url type="bugtracker">https://github.com/IZ0FIU/dxcluster-map/issues</url>
+  <url type="homepage">https://github.com/IZ0FIU/DXClusterMap</url>
+  <url type="bugtracker">https://github.com/IZ0FIU/DXClusterMap/issues</url>
 
   <screenshots>
     <screenshot type="default">
       <caption>Mappa degli spot con la lista e il pannello di propagazione</caption>
-      <image type="source">https://raw.githubusercontent.com/IZ0FIU/dxcluster-map/main/docs/screenshot.png</image>
+      <image type="source">https://raw.githubusercontent.com/IZ0FIU/DXClusterMap/main/docs/screenshot.png</image>
     </screenshot>
     <screenshot>
       <caption>Passaggi satelliti e polar plot</caption>
-      <image type="source">https://raw.githubusercontent.com/IZ0FIU/dxcluster-map/main/docs/passes.png</image>
+      <image type="source">https://raw.githubusercontent.com/IZ0FIU/DXClusterMap/main/docs/passes.png</image>
     </screenshot>
   </screenshots>
 

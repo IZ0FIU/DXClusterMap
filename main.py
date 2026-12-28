@@ -1791,7 +1791,7 @@ class MainWindow(QMainWindow):
         if box.clickedButton() is open_btn:
             QDesktopServices.openUrl(QUrl(
                 info.get("url")
-                or "https://github.com/IZ0FIU/dxcluster-map/releases/latest"))
+                or "https://github.com/IZ0FIU/DXClusterMap/releases/latest"))
         elif box.clickedButton() is skip_btn:
             QSettings().setValue("updates/skipped_version", version)
 
