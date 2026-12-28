@@ -34,14 +34,28 @@ echo "   OK"
 echo "→ Eseguo i test…"
 ./check.sh
 
-echo "→ Aggiorno version.py a $NEW…"
+echo "→ Aggiorno version.py e lo spec RPM a $NEW…"
 python3 - "$NEW" <<'EOF'
 import re, sys
+from datetime import date
 new = sys.argv[1]
 p = "version.py"
 src = open(p, encoding="utf-8").read()
 src = re.sub(r'__version__ = "[^"]*"', f'__version__ = "{new}"', src)
 open(p, "w", encoding="utf-8").write(src)
+
+# Tiene allineata la versione del pacchetto COPR (packaging/dxcluster-map.spec)
+spec = "packaging/dxcluster-map.spec"
+src = open(spec, encoding="utf-8").read()
+src = re.sub(r'^Version:[ \t]*\S+', f'Version:        {new}', src, count=1, flags=re.M)
+if "%changelog\n" in src:
+    today = date.today()
+    day = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")[today.weekday()]
+    month = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
+             "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")[today.month - 1]
+    entry = f"* {day} {month} {today.day:02d} {today.year} IZ0FIU - {new}-1\n- Release {new}\n\n"
+    src = src.replace("%changelog\n", "%changelog\n" + entry, 1)
+open(spec, "w", encoding="utf-8").write(src)
 EOF
 
 git commit -q -am "Release $NEW" || { echo "ERRORE: commit fallito"; exit 1; }

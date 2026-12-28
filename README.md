@@ -30,6 +30,20 @@ desktop; la versione portable non scrive nulla nel sistema. I dati utente
 Al primo avvio Windows SmartScreen potrebbe chiedere conferma perché
 l'eseguibile non è firmato: scegli **Ulteriori informazioni → Esegui comunque**.
 
+### Fedora (COPR)
+
+Per Fedora 43, 44 e 45 (x86_64 e aarch64) c'è il pacchetto RPM nel
+[repository COPR](https://copr.fedorainfracloud.org/coprs/onimatsu/dxcluster-map/):
+
+```bash
+sudo dnf copr enable onimatsu/dxcluster-map
+sudo dnf install dxcluster-map
+```
+
+Poi avvia **DX Cluster Map** dal menu applicazioni (o con `DXClusterMap`).
+Le dipendenze (PySide6/QtWebEngine, sgp4, requests) arrivano dai repository
+Fedora.
+
 ### Linux
 
 L'**AppImage** contiene già Python e Qt: è un singolo file, non serve
