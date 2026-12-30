@@ -200,9 +200,13 @@ class WSJTXListener(QObject):
             self.listening_changed.emit(False, err)
 
     def stop(self):
-        self.socket.close()
-        if self._display_socket is not None:
-            self._display_socket.close()
+        for sock in (self.socket, self._display_socket,
+                     self._relay_socket, self._reply_socket):
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:  # noqa: BLE001
+                    pass
 
     def _send_control(self, data: bytes) -> bool:
         """Invia un comando di controllo a WSJT-X (stesso instradamento)."""

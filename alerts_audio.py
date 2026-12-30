@@ -112,6 +112,10 @@ class AlertSounds(QObject):
         self._piper_lock = threading.Lock()        # una sintesi alla volta
         self._piper_state_lock = threading.Lock()  # sequenza e processo
         self._voice_seq = 0
+        # Processi audio/voce esterni (paplay/aplay, spd-say/espeak, ...)
+        self._external_lock = threading.Lock()
+        self._external_procs = []
+        self._closed = False
 
     # ---------- voce ----------
     def set_voice_engine(self, name: str):
@@ -155,7 +159,7 @@ class AlertSounds(QObject):
 
     def speak(self, text: str):
         text = (text or "").strip()
-        if not text:
+        if not text or self._closed:
             return
         if self._engine_name == "piper" and piper_voice.available():
             self._speak_piper(text)
@@ -188,6 +192,68 @@ class AlertSounds(QObject):
             try:
                 proc.terminate()
             except OSError:
+                pass
+            wait = getattr(proc, "wait", None)
+            if callable(wait):
+                try:
+                    wait(timeout=0.25)
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+                kill = getattr(proc, "kill", None)
+                if callable(kill):
+                    try:
+                        kill()
+                    except OSError:
+                        pass
+                    try:
+                        wait(timeout=0.25)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+    def _spawn_external(self, cmd, **popen_kwargs):
+        """Avvia un processo audio/voce esterno, tracciandolo per lo stop."""
+        with self._external_lock:
+            if self._closed:
+                return None
+            try:
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, **popen_kwargs)
+            except OSError:
+                return None
+            self._external_procs = [
+                p for p in self._external_procs if p.poll() is None]
+            self._external_procs.append(proc)
+            return proc
+
+    def stop(self):
+        """Ferma suoni, voce e processi esterni (chiusura dell'app)."""
+        with self._external_lock:
+            self._closed = True
+        with self._piper_state_lock:
+            self._voice_seq += 1
+        self._stop_piper()
+        with self._external_lock:
+            procs = list(self._external_procs)
+            self._external_procs.clear()
+        for proc in procs:
+            self._terminate_proc(proc)
+        for effect in self._effects.values():
+            try:
+                effect.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if self._voice is not None:
+            try:
+                self._voice.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        if sys.platform.startswith("win"):
+            try:
+                import winsound
+                winsound.PlaySound(None, 0)
+            except Exception:  # noqa: BLE001
                 pass
 
     def _stop_piper(self):
@@ -260,21 +326,19 @@ class AlertSounds(QObject):
             return
         self._cleanup_voice_files(keep=path)
 
-    @staticmethod
-    def _speak_external(text: str):
+    def _speak_external(self, text: str):
         """Fallback con i comandi di sintesi del sistema, senza bloccare la GUI."""
+        if self._closed:
+            return
         if sys.platform.startswith("win"):
-            try:
-                script = (
-                    "Add-Type -AssemblyName System.Speech; "
-                    "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                    f"$s.Speak({text!r})"
-                )
-                subprocess.Popen(["powershell", "-NoProfile", "-Command", script],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            except OSError:
-                pass
+            script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$s.Speak({text!r})"
+            )
+            self._spawn_external(
+                ["powershell", "-NoProfile", "-Command", script],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return
         cmd = None
         if sys.platform == "darwin" and shutil.which("say"):
@@ -286,11 +350,7 @@ class AlertSounds(QObject):
         elif shutil.which("espeak"):
             cmd = ["espeak", "-s", "165", text]
         if cmd:
-            try:
-                subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            except OSError:
-                pass
+            self._spawn_external(cmd)
 
     # ---------- suoni ----------
     def set_volume(self, value: float):
@@ -300,6 +360,8 @@ class AlertSounds(QObject):
             effect.setVolume(self._volume)
 
     def play(self, kind: str = "alert"):
+        if self._closed:
+            return
         effect = self._effects.get(kind) or self._effects.get("alert")
         if effect is None:
             self._play_external(self._paths.get(kind) or self._paths.get("alert"))
@@ -316,10 +378,9 @@ class AlertSounds(QObject):
             log.debug("Riproduzione suono fallita: %s", exc)
             self._play_external(self._paths.get(kind) or self._paths.get("alert"))
 
-    @staticmethod
-    def _play_external(path):
+    def _play_external(self, path):
         """Riproduce un file WAV; restituisce il processo, se disponibile."""
-        if not path:
+        if not path or self._closed:
             return None
         if sys.platform.startswith("win"):
             try:
@@ -337,11 +398,7 @@ class AlertSounds(QObject):
         elif shutil.which("aplay"):
             cmd = ["aplay", "-q", path]
         if cmd:
-            try:
-                return subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL)
-            except OSError:
-                pass
+            return self._spawn_external(cmd)
         return None
 
     def test(self, voice: bool = True):

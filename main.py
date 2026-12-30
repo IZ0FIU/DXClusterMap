@@ -6,11 +6,13 @@ from version import __version__
 log = logging.getLogger(__name__)
 import signal
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from PySide6.QtCore import QObject, QPoint, QSettings, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (QLockFile, QObject, QPoint, QSettings, QSize, Qt,
+                            QTimer, QUrl, Signal)
 from PySide6.QtGui import QAction, QIcon, QPalette, QColor, QDesktopServices, QFont, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QHBoxLayout, QLabel, QLineEdit,
@@ -115,6 +117,14 @@ def _asset_path(name: str) -> str:
     """Percorso di una risorsa, sia in sviluppo sia nel pacchetto PyInstaller."""
     base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
     return os.path.join(base, name)
+
+
+def _acquire_instance_lock():
+    """Blocca una seconda istanza dell'app (evita processi in background)."""
+    lock = QLockFile(os.path.join(tempfile.gettempdir(), "dxcluster-map.lock"))
+    if lock.tryLock(100):
+        return lock
+    return None
 
 
 APP_ICON = _asset_path("icon.png")
@@ -223,6 +233,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"DX Cluster Map v{__version__}")
         self.resize(1480, 880)
+        self._shutdown_done = False
 
         # --- Stato ---
         self.provider = SpotholeProvider()
@@ -322,7 +333,7 @@ class MainWindow(QMainWindow):
         self.tray_icon.setToolTip("DX Cluster Map")
         self.tray_menu = QMenu()
         exit_action = QAction("Esci", self)
-        exit_action.triggered.connect(QApplication.instance().quit)
+        exit_action.triggered.connect(self._quit_app)
         self.tray_menu.addAction(exit_action)
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.show()
@@ -1555,7 +1566,7 @@ class MainWindow(QMainWindow):
         m_file.addSeparator()
         act_quit = QAction("Esci", self)
         act_quit.setShortcut(QKeySequence("Ctrl+Q"))
-        act_quit.triggered.connect(QApplication.instance().quit)
+        act_quit.triggered.connect(self._quit_app)
         m_file.addAction(act_quit)
 
         # Vista
@@ -2832,17 +2843,50 @@ class MainWindow(QMainWindow):
             self.screen().geometryChanged.connect(self._update_layout_orientation)
             QTimer.singleShot(100, self._update_layout_orientation)
 
-    def closeEvent(self, event):
-        # Salvataggio geometria + stato dock (14) e stop del listener WSJT-X
+    def _shutdown(self):
+        """Arresta timer, socket, audio e processi figli (una sola volta)."""
+        if getattr(self, "_shutdown_done", False):
+            return
+        self._shutdown_done = True
+        # Salvataggio geometria + stato dock (14)
         settings = QSettings()
         settings.setValue("ui/geometry", self.saveGeometry())
         settings.setValue("ui/dock_state", self.saveState())
+        for name in ("timer", "second_timer", "alert_timer", "adif_timer",
+                     "solar_timer", "sat_timer", "aos_timer", "pskr_timer",
+                     "_search_timer"):
+            timer = getattr(self, name, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except RuntimeError:
+                    pass
         if self.wsjtx_listener is not None:
             self.wsjtx_listener.stop()
         if getattr(self, "cluster", None) is not None:
             self.cluster.stop()
         self._stop_cluster_test_client()
+        if getattr(self, "alert_sounds", None) is not None:
+            self.alert_sounds.stop()
+        if getattr(self, "tray_icon", None) is not None:
+            self.tray_icon.hide()
+        log.info("Chiusura completata: timer, socket e audio arrestati")
+
+    def _quit_app(self):
+        """Uscita esplicita (menu File, tray o Ctrl+Q)."""
+        self._shutdown()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event):
+        # La chiusura della finestra termina davvero l'app: nessun residuo
+        # in background, nessun timer o processo audio lasciato attivo.
+        self._shutdown()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(0, app.quit)
 
     def _on_screen_changed(self, screen):
         self._update_layout_orientation()
@@ -4406,9 +4450,20 @@ def main():
     if sys.platform.startswith("linux"):
         # associa la finestra al file .desktop (icona corretta in Wayland/GNOME)
         app.setDesktopFileName("io.github.iz0fiu.DXClusterMap")
-    app.setQuitOnLastWindowClosed(False)
+    app.setQuitOnLastWindowClosed(True)
+
+    instance_lock = None
+    if "--smoke-test" not in sys.argv:
+        instance_lock = _acquire_instance_lock()
+        if instance_lock is None:
+            QMessageBox.information(
+                None, "DX Cluster Map",
+                "DX Cluster Map è già in esecuzione.\n"
+                "Usa la finestra già aperta o l'icona nel tray.")
+            return
 
     win = MainWindow()
+    app.aboutToQuit.connect(win._shutdown)
     win.show()
 
     # Controllo nuove release dopo l'avvio (saltato nei test automatici)

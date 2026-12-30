@@ -644,11 +644,26 @@ finally:
     _asnd._stop_piper()
     if hasattr(_asnd, "_piper_proc") and _asnd._piper_proc is not None:
         _asnd._piper_proc.terminate()
-    _AS._play_external = staticmethod(_prev_play_ext)
+    _AS._play_external = _prev_play_ext
     _aa.piper_voice.get_engine = _prev_engine_getter
     _aa.piper_voice.available = _prev_avail
     _aa.piper_voice.CACHE_DIR = _prev_cache
     _sh2.rmtree(_tmp_voice, ignore_errors=True)
+
+# Chiusura: AlertSounds.stop() termina i processi audio/voce esterni
+_asnd_stop = _AS()
+_proc_ext = _asnd_stop._spawn_external(
+    [sys.executable, "-c", "import time; time.sleep(30)"])
+assert _proc_ext is not None and _proc_ext.poll() is None, \
+    "processo esterno audio non avviato"
+_asnd_stop.stop()
+assert _asnd_stop._closed and not _asnd_stop._external_procs, \
+    "AlertSounds.stop() non segna lo stato chiuso"
+assert _proc_ext.poll() is not None, \
+    "AlertSounds.stop() non termina i processi audio/voce esterni"
+assert _asnd_stop._spawn_external(
+    [sys.executable, "-c", "pass"]) is None, \
+    "processo avviato dopo lo stop"
 
 # Reply WSJT-X: parsing decodifica con campi grezzi e datagramma Reply
 import struct as _struct
@@ -2134,6 +2149,7 @@ _c_old_sel = set(w.selected_continents)
 _c_old_qs = _c_qs.value("filters/continents", None)
 _c_old_legacy = _c_qs.value("filters/continent", None)
 try:
+    w._select_all_continents()
     w.continent_checkboxes["NA"].setChecked(False)
     w.continent_checkboxes["AS"].setChecked(False)
     assert w.selected_continents == set(main.CONTINENT_CODES) - {"NA", "AS"}, \
@@ -2251,6 +2267,31 @@ finally:
     else:
         _ui_qs.setValue("ui/map_mode", _ui_old_mode)
     w._apply_filter()
+
+# Chiusura finestra: tutti i servizi, i timer e l'audio vengono arrestati
+_cluster_stops = []
+_orig_cluster_stop = w.cluster.stop
+def _spy_cluster_stop():
+    _cluster_stops.append(True)
+    _orig_cluster_stop()
+w.cluster.stop = _spy_cluster_stop
+_ws_stops = []
+_had_ws_listener = w.wsjtx_listener is not None
+if _had_ws_listener:
+    _orig_ws_stop = w.wsjtx_listener.stop
+    def _spy_ws_stop():
+        _ws_stops.append(True)
+        _orig_ws_stop()
+    w.wsjtx_listener.stop = _spy_ws_stop
+w.close()
+assert _cluster_stops, "la chiusura non ferma il DX Cluster"
+assert not _had_ws_listener or _ws_stops, "la chiusura non ferma WSJT-X"
+assert all(not t.isActive() for t in (
+    w.timer, w.second_timer, w.alert_timer, w.adif_timer, w.solar_timer,
+    w.sat_timer, w.aos_timer, w.pskr_timer, w._search_timer)), \
+    "timer ancora attivi dopo la chiusura"
+assert w.alert_sounds._closed, "audio non arrestato dopo la chiusura"
+assert w._shutdown_done, "shutdown non eseguito"
 
 print(f"   versione {__version__} — interfaccia OK")
 EOF
