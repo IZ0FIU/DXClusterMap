@@ -1,5 +1,5 @@
 Name:           dxcluster-map
-Version:        2.7.0
+Version:        2.7.1
 Release:        1%{?dist}
 Summary:        Interactive map of amateur radio spots
 
@@ -67,5 +67,8 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/io.github.iz0f
 %{_datadir}/icons/hicolor/512x512/apps/io.github.iz0fiu.DXClusterMap.png
 
 %changelog
+* Wed Dec 30 2026 IZ0FIU - 2.7.1-1
+- Release 2.7.1
+
 * Mon Dec 28 2026 IZ0FIU - 2.7.0-1
 - Initial package
